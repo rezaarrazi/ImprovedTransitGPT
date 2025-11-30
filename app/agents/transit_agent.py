@@ -6,7 +6,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from app.prompts.system_prompts import MAIN_LLM_USER_PROMPT
-from app.prompts.few_shot import generate_dynamic_few_shot
+from app.prompts.few_shot import generate_dynamic_few_shot_sync
 from app.tools.gtfs_tools import get_gtfs_tools
 from app.tools.sandbox_tool import create_execute_python_code
 from app.core.code_executor import CodeExecutor
@@ -95,10 +95,11 @@ class TransitAgent:
         Returns:
             Dictionary with execution results
         """
-        # Get few-shot examples
-        few_shot_examples = generate_dynamic_few_shot(
+        # Get few-shot examples (use sync version for backward compatibility)
+        from app.prompts.few_shot import generate_dynamic_few_shot_sync_sync
+        few_shot_examples = generate_dynamic_few_shot_sync(
             user_input,
-            method="sentence_transformer",
+            method="tfidf",  # Use tfidf for sync compatibility
             allow_viz=self.allow_viz,
         )
         
@@ -160,9 +161,9 @@ class TransitAgent:
     
     async def astream_events(self, user_input: str):
         """Stream agent events for real-time UI updates"""
-        few_shot_examples = generate_dynamic_few_shot(
+        few_shot_examples = generate_dynamic_few_shot_sync(
             user_input,
-            method="sentence_transformer",
+            method="tfidf",  # Use tfidf for sync compatibility
             allow_viz=self.allow_viz,
         )
         

@@ -13,9 +13,8 @@ from app.core.gtfs_loader import GTFSLoader
 from app.core.code_executor import CodeExecutor
 from app.core.memory import CheckpointMemory
 from app.core.visualization import VisualizationHandler
-from app.agents.transit_agent import TransitAgent
+from app.agents.multi_agent_graph import MultiAgentGraph
 from app.agents.moderation_agent import ModerationAgent
-from app.agents.summary_agent import SummaryAgent
 from app.prompts.templates import generate_system_prompt
 from app.utils.constants import FILE_MAPPING, AVAILABLE_LLMS
 from app.prompts.system_prompts import MODERATION_LLM_BLOCK_RESPONSE
@@ -45,7 +44,7 @@ def get_user_session() -> Dict[str, Any]:
             "loader": None,
             "code_executor": None,
             "memory": CheckpointMemory(),
-            "transit_agent": None,
+            "multi_agent_graph": None,
         }
     return user_sessions[user_id]
 
@@ -78,15 +77,18 @@ async def initialize_components(session: Dict[str, Any]):
         # Generate system prompt
         system_prompt = generate_system_prompt(loader, session["allow_viz"])
         
-        # Initialize transit agent
-        transit_agent = TransitAgent(
+        # Get max retries from session settings
+        max_retries = 3 if session.get("retry_code", True) else 0
+        
+        # Initialize multi-agent graph
+        multi_agent_graph = MultiAgentGraph(
             model=session["model"],
             system_prompt=system_prompt,
             code_executor=code_executor,
-            memory=session["memory"],
             allow_viz=session["allow_viz"],
+            max_retries=max_retries,
         )
-        session["transit_agent"] = transit_agent
+        session["multi_agent_graph"] = multi_agent_graph
         
         return True
     except Exception as e:
@@ -160,7 +162,7 @@ async def on_message(message: cl.Message):
     user_input = message.content
     
     # Initialize components on first message
-    if not session.get("transit_agent"):
+    if not session.get("multi_agent_graph"):
         # Initialize components
         init_step = cl.Step(name="Initialize GTFS Feed", type="tool")
         await init_step.__aenter__()
@@ -203,16 +205,21 @@ async def on_message(message: cl.Message):
     code_generation_step = cl.Step(name="Generating Code", type="tool")
     await code_generation_step.__aenter__()
     
-    transit_agent = session["transit_agent"]
+    multi_agent_graph = session["multi_agent_graph"]
     generated_code = ""
     final_agent_response = ""
     execution_result = None
+    gtfs_result = None
     
     try:
         # Stream agent events and capture final response
         logger.debug(f"Starting to stream events for user input: {user_input[:100]}")
         event_count = 0
-        async for event in transit_agent.astream_events(user_input):
+        
+        # Get chat history
+        chat_history = session["memory"].get_messages()
+        
+        async for event in multi_agent_graph.astream_events(user_input, messages=chat_history):
             event_count += 1
             event_type = event.get("event", "")
             event_name = event.get("name", "")
@@ -476,14 +483,34 @@ async def on_message(message: cl.Message):
         await code_generation_step.update()
         await code_generation_step.__aexit__(None, None, None)
         
-        # Execute code if present
-        if generated_code and "```python" in generated_code:
-            exec_result = transit_agent.code_executor.execute(generated_code)
-            execution_result = exec_result
+        # Get final state to extract results (run graph to completion)
+        final_state = await multi_agent_graph.run(user_input, messages=chat_history)
+        gtfs_result = final_state.get("gtfs_result")
+        summary_result = final_state.get("summary_result")
+        
+        # Extract execution result from GTFS result if available
+        if gtfs_result and isinstance(gtfs_result, dict):
+            # Check if there was an error
+            if gtfs_result.get("error"):
+                execution_result = {
+                    "code_output": None,
+                    "eval_success": False,
+                    "error_message": gtfs_result.get("error"),
+                }
+            else:
+                execution_result = {
+                    "code_output": gtfs_result,
+                    "eval_success": True,
+                    "error_message": None,
+                }
+        
+        # Use summary result as final response
+        if summary_result:
+            final_agent_response = summary_result
         
         # Step 3: Visualization (if applicable)
-        if execution_result and execution_result.get("eval_success"):
-            viz_data = execution_result.get("code_output")
+        if gtfs_result and isinstance(gtfs_result, dict) and not gtfs_result.get("error"):
+            viz_data = gtfs_result
             if viz_data:
                 viz_handler = VisualizationHandler()
                 display_data = viz_handler.prepare_for_display(viz_data)
@@ -516,71 +543,26 @@ async def on_message(message: cl.Message):
                             elements=[cl.Dataframe(name="data", data=element["data"])],
                         ).send()
         
-        # Step 4: Summary
+        # Step 4: Display Summary
         summary_msg = cl.Message(content="")
         await summary_msg.send()
         
-        summary_agent = SummaryAgent()
-        
-        # Stream summary token-by-token
-        summarized_eval = None
-        if execution_result:
-            from app.utils.helpers import summarize_large_output
-            from app.utils.constants import MAX_ROWS, MAX_CHARS
-            summarized_eval = summarize_large_output(
-                execution_result.get("code_output"), 
-                MAX_ROWS, 
-                MAX_CHARS
-            )
-        
-        from app.prompts.system_prompts import SUMMARY_LLM_SYSTEM_PROMPT, SUMMARY_LLM_USER_PROMPT
-        user_prompt = SUMMARY_LLM_USER_PROMPT.format(
-            question=user_input,
-            response=generated_code or final_agent_response or "No code generated",
-            evaluation=summarized_eval or "",
-            success=execution_result.get("eval_success", False) if execution_result else False,
-            error=execution_result.get("error_message", "") if execution_result else "",
-        )
-        
-        messages = [
-            SystemMessage(content=SUMMARY_LLM_SYSTEM_PROMPT),
-            HumanMessage(content=user_prompt),
-        ]
-        
-        # Stream summary response token-by-token using stream_token
-        full_summary = ""
-        logger.debug("Starting summary generation")
-        try:
-            chunk_count = 0
-            async for chunk in summary_agent.llm.astream(messages):
-                chunk_count += 1
-                logger.debug(f"Summary chunk #{chunk_count}: type={type(chunk)}")
-                if hasattr(chunk, 'content'):
-                    token = chunk.content
-                    if token:
-                        full_summary += token
-                        logger.debug(f"Streaming summary token: {token[:50]}, total length: {len(full_summary)}")
-                        await summary_msg.stream_token(token)
-                else:
-                    # Handle AIMessageChunk or other chunk types
-                    content = getattr(chunk, 'content', None)
-                    if content:
-                        full_summary += content
-                        logger.debug(f"Streaming summary content: {content[:50]}, total length: {len(full_summary)}")
-                        await summary_msg.stream_token(content)
-            logger.debug(f"Summary generation complete. Total chunks: {chunk_count}, Final length: {len(full_summary)}")
-        except Exception as e:
-            logger.error(f"Error during summary generation: {e}", exc_info=True)
-            # If streaming fails, show the agent response directly
-            if not full_summary:
-                fallback_content = final_agent_response or generated_code or "Response generated successfully."
-                summary_msg.content = fallback_content
-                await summary_msg.update()
-                full_summary = fallback_content
-            else:
-                error_note = f"\n\n(Note: Summary generation encountered an issue: {str(e)})"
-                full_summary += error_note
-                await summary_msg.stream_token(error_note)
+        # Stream summary if available
+        if summary_result:
+            # Summary is already generated by the summary agent
+            # Stream it token by token for better UX
+            full_summary = summary_result
+            # Split into words for token-by-token streaming effect
+            words = full_summary.split()
+            for i, word in enumerate(words):
+                token = word + (" " if i < len(words) - 1 else "")
+                await summary_msg.stream_token(token)
+        else:
+            # Fallback if no summary
+            fallback_content = final_agent_response or "Response generated successfully."
+            summary_msg.content = fallback_content
+            await summary_msg.update()
+            full_summary = fallback_content
         
         # Update memory
         session["memory"].add_message("user", user_input)
@@ -604,12 +586,8 @@ async def on_settings_update(settings: Dict[str, Any]):
     
     if "model" in settings:
         session["model"] = settings["model"]
-        # If agent exists, update model without full reinit
-        if session.get("transit_agent"):
-            session["transit_agent"].model = settings["model"]
-            session["transit_agent"].llm = session["transit_agent"]._get_llm()
-        else:
-            needs_reinit = True
+        # Model change requires full reinit for multi-agent graph
+        needs_reinit = True
     
     if "allow_viz" in settings:
         session["allow_viz"] = settings["allow_viz"]

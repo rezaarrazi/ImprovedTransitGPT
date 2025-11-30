@@ -21,6 +21,7 @@ dependencies = [
     "langchain-google-genai>=3.2.0",
     "langchain-openai>=1.1.0",
     "langgraph>=1.0.4",
+    "langgraph-cli[inmem]>=0.3.4",
     "mapclassify>=2.10.0",
     "matplotlib>=3.10.7",
     "numpy>=2.3.5",

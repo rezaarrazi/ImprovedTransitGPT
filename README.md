@@ -4,22 +4,30 @@ An improved version of TransitGPT built with LangChain, FastAPI, and Chainlit. T
 
 ## Features
 
+- **Multi-Agent Architecture**: Orchestrator coordinates specialized GTFS and Summary agents
 - **Interactive Chat Interface**: Chainlit-based UI with real-time streaming
 - **Code Generation**: LLM-powered Python code generation for GTFS analysis
+- **Automatic Retry Logic**: Automatically retries failed code execution (configurable, default: 3 attempts)
 - **Sandbox Execution**: Safe code execution using LangChain sandbox
 - **Visualization Support**: Generate maps (Folium), plots (Plotly/Matplotlib), and tables
 - **Multiple LLM Support**: OpenAI, Anthropic Claude, Google Gemini
 - **Memory Management**: Checkpoint-based conversation memory
 - **Tool Visualization**: Real-time tool call visualization in UI
 - **Streaming Responses**: Token-by-token streaming of LLM responses
+- **LangGraph Studio Support**: Debug and visualize agent workflows
 
 ## Architecture
 
+- **Multi-Agent System**: Orchestrator Agent coordinates GTFS Agent and Summary Agent
+- **GTFS Agent**: Specialized agent that generates Python code, executes it via sandbox, and outputs structured JSON
+- **Summary Agent**: Processes GTFS results and generates user-friendly responses with visualization capabilities
 - **Backend**: FastAPI for API endpoints
 - **UI**: Chainlit for interactive chat interface
-- **Agent Framework**: LangChain for agent orchestration
+- **Agent Framework**: LangGraph for multi-agent orchestration
 - **Code Execution**: LangChain experimental sandbox
 - **Memory**: LangChain checkpoint memory system
+
+See `docs/agent_architecture.md` for detailed architecture diagrams and `docs/retry_logic.md` for retry mechanism documentation.
 
 ## Setup
 
@@ -87,6 +95,28 @@ An improved version of TransitGPT built with LangChain, FastAPI, and Chainlit. T
    uv run chainlit run app/chainlit_app.py
    ```
 
+## Running in LangGraph Studio
+
+You can also run and debug the multi-agent system in LangGraph Studio for visualization and testing:
+
+1. **Start LangGraph Studio**:
+   ```bash
+   uv run langgraph dev
+   ```
+
+2. **Open LangGraph Studio**:
+   - Navigate to [https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024](https://smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024)
+   - Select the `transit_multi_agent` graph
+
+3. **Test queries**: Use the input format:
+   ```json
+   {
+     "messages": [{"role": "user", "content": "How many bus routes are in the system?"}]
+   }
+   ```
+
+The graph automatically loads the first available GTFS feed and uses your configured LLM. See `LANGGRAPH_STUDIO.md` for detailed documentation.
+
 ## Usage
 
 1. **Start the application**: Run Chainlit app
@@ -118,9 +148,10 @@ ImprovedTransitGPT/
 ## Key Components
 
 ### Agents
-- **TransitAgent**: Main LangChain agent for GTFS analysis
-- **ModerationAgent**: Query moderation and filtering
-- **SummaryAgent**: Generate user-friendly summaries
+- **Orchestrator Agent**: Main supervisor that routes between agents using LangGraph
+- **GTFS Agent**: Specialized agent for GTFS data queries, code generation, and execution
+- **Summary Agent**: Generates user-friendly summaries with visualization tools
+- **Moderation Agent**: Query moderation and filtering
 
 ### Tools
 - **GTFS Tools**: Find stops, routes, geocoding, etc.

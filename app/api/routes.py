@@ -9,7 +9,7 @@ from app.utils.constants import FILE_MAPPING, AVAILABLE_LLMS
 from app.core.gtfs_loader import GTFSLoader
 from app.core.code_executor import CodeExecutor
 from app.core.memory import CheckpointMemory
-from app.agents.transit_agent import TransitAgent
+from app.agents.multi_agent_graph import MultiAgentGraph
 from app.prompts.templates import generate_system_prompt
 
 router = APIRouter()
@@ -132,17 +132,20 @@ async def chat_stream(request: ChatRequest):
                 allow_viz=request.allow_viz,
             )
             
-            transit_agent = TransitAgent(
+            # Get max retries from request
+            max_retries = 3 if request.retry_code else 0
+            
+            multi_agent_graph = MultiAgentGraph(
                 model=request.model,
                 system_prompt=system_prompt,
                 code_executor=code_executor,
-                memory=memory,
                 allow_viz=request.allow_viz,
+                max_retries=max_retries,
             )
             
             # Stream events (same as Chainlit does)
             event_count = 0
-            async for event in transit_agent.astream_events(request.message):
+            async for event in multi_agent_graph.astream_events(request.message):
                 event_count += 1
                 
                 # Serialize event for JSON output

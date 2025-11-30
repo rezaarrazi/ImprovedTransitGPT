@@ -150,6 +150,7 @@ cython_debug/
 # Cursor
 .cursor/
 .files/
+.langgraph_api/
 
 # PyCharm
 .idea/
