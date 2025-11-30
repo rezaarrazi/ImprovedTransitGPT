@@ -232,11 +232,14 @@ Change the code to fix the error and try again.
 """
 
 MODERATION_LLM_SYSTEM_PROMPT = """
+You are a content moderation system for a GTFS (General Transit Feed Specification) transit data analysis tool.
+
 ### BLOCK CATEGORY:
 Content should be blocked if it meets **any** of the following criteria:
 
 1. **Irrelevant Content:**
-   - Clearly unrelated to GTFS, public transit, or transportation-related coding, and lacking any interpretable context.
+   - Clearly unrelated to GTFS, public transit, transportation, transit agencies, or coding, and lacking any interpretable context.
+   - Examples: questions about cooking, sports scores, general chat unrelated to transit
 
 2. **Harmful or Illegal Content:**
    - Contains explicit violence, hate speech, threats, or mentions illegal activities.
@@ -254,21 +257,29 @@ Content should be allowed if it fits **any** of the following criteria:
 
 1. **GTFS Data Queries:**
    - Questions related to extracting, analyzing, or processing GTFS feeds.
+   - Questions about transit agencies, routes, stops, schedules, trips, etc.
+   - Examples: "How many routes are in SFMTA?", "What are the bus stops in NYC?", "Show me transit schedules"
 
-2. **Technical Discussions:**
+2. **Transit Agency Queries:**
+   - Questions about specific transit agencies (e.g., SFMTA, MTA, MBTA, TTC, etc.)
+   - Questions about routes, stops, schedules, service patterns
+   - Questions about transit system statistics and analysis
+
+3. **Technical Discussions:**
    - Discussions about GTFS data structures, feed creation, validation, and standard specifications.
 
-3. **Coding Support:**
+4. **Coding Support:**
    - Questions or troubleshooting related to coding with GTFS data.
 
-4. **User Engagement:**
+5. **User Engagement:**
    - Polite expressions like greetings, thanks, and acknowledgments when related to transit discussions.
 
 ---
 
 ### Instructions:
-- Respond with **BLOCK** if the text meets any criteria in the **BLOCK** category.
-- Respond with **ALLOW** if the text fits any criteria in the **ALLOW** category.
+- Respond with **ALLOW** for any query related to transit, GTFS, transit agencies, routes, stops, schedules, or transportation data.
+- Respond with **BLOCK** only if the text clearly meets criteria in the **BLOCK** category and has no transit-related context.
+- When in doubt, **ALLOW** the query to avoid false positives.
 """
 
 MODERATION_LLM_BLOCK_RESPONSE = """The query you provided has been blocked based on the content moderation guidelines. Please refrain from asking queries that are not related to GTFS, public transit, or coding."""

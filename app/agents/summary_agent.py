@@ -8,6 +8,7 @@ from app.agents.state import AgentState
 from app.prompts.system_prompts import (
     SUMMARY_LLM_SYSTEM_PROMPT,
     SUMMARY_LLM_USER_PROMPT,
+    MODERATION_LLM_BLOCK_RESPONSE,
 )
 from app.utils.constants import SUMMARY_LLM, SUMMARY_LLM_TEMPERATURE
 from app.utils.helpers import summarize_large_output
@@ -61,6 +62,19 @@ class SummaryAgent:
         Returns:
             Updated state with summary_result
         """
+        # Check if moderation failed
+        moderation_passed = state.get("moderation_passed", True)
+        if moderation_passed is False:
+            # Query was blocked, return blocked message
+            blocked_message = MODERATION_LLM_BLOCK_RESPONSE
+            messages = state.get("messages", [])
+            return {
+                **state,
+                "messages": messages + [AIMessage(content=blocked_message)],
+                "summary_result": blocked_message,
+                "error": None,
+            }
+        
         user_query = state.get("user_query", "")
         gtfs_result = state.get("gtfs_result", {})
         messages = state.get("messages", [])

@@ -1,12 +1,11 @@
 """Orchestrator Agent - Main supervisor for multi-agent system"""
-from typing import Literal, Union
+from typing import Literal
 from typing_extensions import TypedDict
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.types import Command
-from langgraph.graph import END
 from app.agents.state import AgentState
 from app.utils.constants import MAIN_LLM_TEMPERATURE
 
@@ -22,7 +21,7 @@ def make_supervisor_node(llm: BaseChatModel, members: list[str]) -> callable:
     Returns:
         Supervisor node function
     """
-    options = ["FINISH"] + members
+    options = members
     
     system_prompt = (
         "You are a supervisor orchestrating a multi-agent system for GTFS transit data analysis. "
@@ -32,16 +31,17 @@ def make_supervisor_node(llm: BaseChatModel, members: list[str]) -> callable:
         "Given a user query, analyze what needs to be done:\n"
         "1. If the query requires GTFS data analysis or code generation, route to `gtfs_agent`\n"
         "2. Once GTFS agent has completed and returned results, route to `summary_agent` to generate a user-friendly response\n"
-        "3. When the workflow is complete, respond with FINISH\n\n"
+        "3. If the query doesn't require GTFS analysis, route directly to `summary_agent`\n\n"
         "Your response must be a JSON object with two fields:\n"
-        "- `next`: The agent to route to next (one of: {options}), or 'FINISH' if done\n"
+        "- `next`: The agent to route to next (one of: {options})\n"
         "- `task`: Explicit instructions for what the selected agent should do\n\n"
-        "Always route to gtfs_agent first for data queries, then to summary_agent after gtfs_agent completes."
+        "Always route to gtfs_agent first for data queries, then to summary_agent after gtfs_agent completes. "
+        "The summary_agent will handle the final response formatting."
     )
     
     # Create Literal type for router options
     # Hardcode the options since we know them
-    RouterNext = Literal["FINISH", "gtfs_agent", "summary_agent"]
+    RouterNext = Literal["gtfs_agent", "summary_agent"]
     
     class Router(TypedDict):
         """Router decision structure"""
@@ -87,7 +87,7 @@ def make_supervisor_node(llm: BaseChatModel, members: list[str]) -> callable:
             else:
                 context += "Status: GTFS agent completed. Need to route to summary agent.\n"
         elif gtfs_result and summary_result:
-            context += "Status: Both agents completed. Ready to finish.\n"
+            context += "Status: Both agents completed. Route to summary_agent for final response.\n"
         
         messages.append({"role": "user", "content": context})
         
@@ -101,11 +101,9 @@ def make_supervisor_node(llm: BaseChatModel, members: list[str]) -> callable:
         MAX_DELEGATIONS = 10
         
         if delegation_count > MAX_DELEGATIONS:
-            goto = "FINISH"
-            task_instruction = "Maximum workflow steps reached. Terminating to avoid infinite loop."
-        
-        if goto == "FINISH":
-            goto = END
+            # Route to summary_agent instead of FINISH
+            goto = "summary_agent"
+            task_instruction = "Maximum workflow steps reached. Provide a final response to the user."
         
         # Update state with next agent and task
         metadata = state.get("metadata", {})
@@ -115,7 +113,7 @@ def make_supervisor_node(llm: BaseChatModel, members: list[str]) -> callable:
         return Command(
             goto=goto,
             update={
-                "next_agent": goto if goto != END else "FINISH",
+                "next_agent": goto,
                 "current_task": task_instruction,
                 "metadata": metadata,
             }

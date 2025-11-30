@@ -1,9 +1,11 @@
 """Moderation agent for query filtering"""
+from typing import Literal
+from typing_extensions import TypedDict
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage
 from app.prompts.system_prompts import MODERATION_LLM_SYSTEM_PROMPT
-from app.utils.constants import MODERATION_LLM, MODERATION_LLM_TEMPERATURE, MODERATION_LLM_MAX_TOKENS
+from app.utils.constants import MODERATION_LLM, MODERATION_LLM_TEMPERATURE
 
 
 class ModerationAgent:
@@ -19,20 +21,17 @@ class ModerationAgent:
             return ChatOpenAI(
                 model_name=self.model,
                 temperature=MODERATION_LLM_TEMPERATURE,
-                max_tokens=MODERATION_LLM_MAX_TOKENS,
             )
         elif self.model.startswith("claude"):
             return ChatAnthropic(
                 model=self.model,
                 temperature=MODERATION_LLM_TEMPERATURE,
-                max_tokens=MODERATION_LLM_MAX_TOKENS,
             )
         else:
             # Default to OpenAI
             return ChatOpenAI(
                 model_name="gpt-4o",
                 temperature=MODERATION_LLM_TEMPERATURE,
-                max_tokens=MODERATION_LLM_MAX_TOKENS,
             )
     
     async def check(self, query: str) -> bool:
@@ -42,13 +41,45 @@ class ModerationAgent:
         Returns:
             True if allowed, False if blocked
         """
+        # Handle empty or None queries - default to allow
+        if not query or not query.strip():
+            return True
+        
+        # Use structured output for reliable parsing
+        ModerationDecision = Literal["ALLOW", "BLOCK"]
+        
+        class ModerationResponse(TypedDict):
+            """Moderation decision structure"""
+            decision: ModerationDecision
+            reason: str
+        
         messages = [
             SystemMessage(content=MODERATION_LLM_SYSTEM_PROMPT),
-            HumanMessage(content=query),
+            HumanMessage(content=query.strip()),
         ]
         
-        response = await self.llm.ainvoke(messages)
-        result = response.content.strip().upper()
-        
-        return "ALLOW" in result and "BLOCK" not in result
+        try:
+            # Try structured output first (works with OpenAI and Claude)
+            response = await self.llm.with_structured_output(ModerationResponse).ainvoke(messages)
+            decision = response.get("decision", "ALLOW").upper()
+            return decision == "ALLOW"
+        except Exception:
+            # Fallback to text parsing if structured output fails
+            response = await self.llm.ainvoke(messages)
+            result = response.content.strip().upper()
+            
+            # More robust parsing: check for explicit ALLOW/BLOCK
+            if result.startswith("ALLOW") or result == "ALLOW":
+                return True
+            elif result.startswith("BLOCK") or result == "BLOCK":
+                return False
+            
+            # Default: if unclear, allow (to avoid false positives)
+            # Check if result contains block-related words
+            block_indicators = ["BLOCK", "REJECT", "DENY", "REFUSE"]
+            if any(indicator in result for indicator in block_indicators):
+                return False
+            
+            # Default to allow for safety
+            return True
 
