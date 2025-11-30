@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 load_dotenv()  # Load environment variables from .env file
 
 import chainlit as cl
+from chainlit.input_widget import Select, Switch
 import os
 import time
 import logging
@@ -95,21 +96,61 @@ async def initialize_components(session: Dict[str, Any]):
 
 @cl.on_chat_start
 async def on_chat_start():
-    """Initialize chat session"""
+    """Initialize chat settings form"""
+    # Get default values
+    default_gtfs = list(FILE_MAPPING.keys())[0] if FILE_MAPPING else None
+    default_model = AVAILABLE_LLMS[0] if AVAILABLE_LLMS else "gpt-4o"
+    
+    # Find initial indices for selects
+    gtfs_values = list(FILE_MAPPING.keys()) if FILE_MAPPING else []
+    gtfs_initial_index = 0
+    if default_gtfs and default_gtfs in gtfs_values:
+        gtfs_initial_index = gtfs_values.index(default_gtfs)
+    
+    model_initial_index = 0
+    if default_model and default_model in AVAILABLE_LLMS:
+        model_initial_index = AVAILABLE_LLMS.index(default_model)
+    
+    # Create chat settings
+    settings = await cl.ChatSettings(
+        [
+            Select(
+                id="gtfs_feed",
+                label="GTFS Feed",
+                values=gtfs_values if gtfs_values else ["No feeds available"],
+                initial_index=gtfs_initial_index,
+                tooltip="Select a GTFS feed to analyze",
+            ),
+            Select(
+                id="model",
+                label="LLM Model",
+                values=AVAILABLE_LLMS if AVAILABLE_LLMS else ["gpt-4o"],
+                initial_index=model_initial_index,
+                tooltip="Select the language model to use",
+            ),
+            Switch(
+                id="allow_viz",
+                label="Allow Visualization",
+                initial=False,
+                tooltip="Enable visualization generation along with code",
+            ),
+            Switch(
+                id="retry_code",
+                label="Retry Code on Failure",
+                initial=True,
+                tooltip="Automatically retry code generation if it fails",
+            ),
+        ]
+    ).send()
+    
+    # Initialize session with default values
     session = get_user_session()
-    
-    # Send welcome message
-    welcome_msg = cl.Message(
-        content="Welcome to Improved TransitGPT! 🚌\n\nI can help you analyze GTFS transit data. "
-        "Select your GTFS feed and LLM model from the settings, then ask me anything about transit data!"
-    )
-    await welcome_msg.send()
-    
-    # Initialize components
-    if not await initialize_components(session):
-        await cl.Message(
-            content="Error: Could not initialize GTFS feed. Please check your configuration."
-        ).send()
+    if default_gtfs:
+        session["gtfs_feed"] = default_gtfs
+    if default_model:
+        session["model"] = default_model
+    session["allow_viz"] = False
+    session["retry_code"] = True
 
 
 @cl.on_message
@@ -117,6 +158,25 @@ async def on_message(message: cl.Message):
     """Handle incoming messages"""
     session = get_user_session()
     user_input = message.content
+    
+    # Initialize components on first message
+    if not session.get("transit_agent"):
+        # Initialize components
+        init_step = cl.Step(name="Initialize GTFS Feed", type="tool")
+        await init_step.__aenter__()
+        init_step.input = f"Initializing GTFS feed: {session.get('gtfs_feed', 'Unknown')}"
+        await init_step.update()
+        
+        if not await initialize_components(session):
+            init_step.output = "Error: Could not initialize GTFS feed. Please check your configuration."
+            init_step.is_error = True
+            await init_step.update()
+            await init_step.__aexit__(None, None, None)
+            return
+        
+        init_step.output = "GTFS feed initialized successfully"
+        await init_step.update()
+        await init_step.__aexit__(None, None, None)
     
     # Step 1: Moderation
     moderation_step = cl.Step(name="Moderation", type="tool")
@@ -139,16 +199,7 @@ async def on_message(message: cl.Message):
     await moderation_step.update()
     await moderation_step.__aexit__(None, None, None)
     
-    # Ensure components are initialized
-    if not session.get("transit_agent"):
-        if not await initialize_components(session):
-            await cl.Message(content="Error: Components not initialized").send()
-            return
-    
     # Step 2: Code Generation and Execution
-    code_msg = cl.Message(content="")
-    await code_msg.send()
-    
     code_generation_step = cl.Step(name="Generating Code", type="tool")
     await code_generation_step.__aenter__()
     
@@ -264,14 +315,12 @@ async def on_message(message: cl.Message):
                             except Exception:
                                 pass
                 
-                # Stream content (even if empty string - some chunks are empty during streaming)
+                # Capture content (but don't stream it - it will be shown in the tool step)
                 if content is not None:  # Allow empty strings to pass through
                     generated_code += content
                     final_agent_response += content
-                    if content:  # Only stream non-empty content
-                        logger.debug(f"Streaming token: {content[:50]}, total length: {len(generated_code)}")
-                        # Use stream_token for proper streaming
-                        await code_msg.stream_token(content)
+                    if content:  # Only log non-empty content
+                        logger.debug(f"Captured token: {content[:50]}, total length: {len(generated_code)}")
                 else:
                     # Only log warning for first few events to avoid spam
                     if event_count <= 5:
@@ -340,9 +389,47 @@ async def on_message(message: cl.Message):
             elif event_type == "on_tool_start":
                 tool_name = event.get("name", "Unknown Tool")
                 logger.debug(f"Tool start: {tool_name}")
+                
+                # Extract tool input/arguments
+                tool_input = event.get("data", {}).get("input", {})
+                logger.debug(f"Tool input: {tool_input}")
+                
                 tool_step = cl.Step(name=tool_name, type="tool", parent_id=code_generation_step.id)
                 await tool_step.__aenter__()
-                tool_step.input = f"Executing {tool_name}..."
+                
+                # If this is the execute_python_code tool, capture and display the code
+                if tool_name == "execute_python_code" or "execute_python_code" in str(tool_name).lower():
+                    # Extract code from tool input
+                    code_arg = ""
+                    if isinstance(tool_input, dict):
+                        code_arg = tool_input.get("code", "")
+                    elif isinstance(tool_input, str):
+                        code_arg = tool_input
+                    
+                    if code_arg:
+                        # Store the actual generated code
+                        if not generated_code or len(code_arg) > len(generated_code):
+                            generated_code = code_arg
+                            logger.debug(f"Captured generated code from tool call: {len(code_arg)} chars")
+                        
+                        # Display the code in the tool step input (this is what the user wants to see)
+                        # Extract Python code if it's wrapped in markdown
+                        display_code = code_arg
+                        if "```python" in code_arg:
+                            import re
+                            code_matches = re.findall(r"```python\n(.*?)```", code_arg, re.DOTALL)
+                            if code_matches:
+                                display_code = code_matches[0].strip()
+                        
+                        tool_step.input = f"```python\n{display_code}\n```"
+                        logger.debug(f"Displaying code in tool step: {len(display_code)} chars")
+                    else:
+                        tool_step.input = f"Executing {tool_name}..."
+                else:
+                    tool_step.input = f"Executing {tool_name}..."
+                    if isinstance(tool_input, dict):
+                        tool_step.input += f"\n\nInput: {json.dumps(tool_input, indent=2)[:500]}"
+                
                 await tool_step.update()
                 session["current_tool_step"] = tool_step
             
@@ -366,10 +453,23 @@ async def on_message(message: cl.Message):
         logger.debug(f"Finished streaming. Total events: {event_count}")
         logger.debug(f"Generated code length: {len(generated_code)}, Final response length: {len(final_agent_response)}")
         
-        # Finalize code generation step
-        if generated_code:
-            code_generation_step.input = f"```python\n{generated_code}\n```"
-            code_generation_step.output = "Code generated"
+        # Extract Python code from generated_code if it contains markdown blocks
+        python_code = generated_code
+        if "```python" in generated_code:
+            import re
+            code_matches = re.findall(r"```python\n(.*?)```", generated_code, re.DOTALL)
+            if code_matches:
+                python_code = code_matches[0].strip()
+        
+        # Finalize code generation step - display the generated code
+        if python_code and python_code.strip():
+            # Display the Python code in the step
+            code_generation_step.input = f"```python\n{python_code}\n```"
+            code_generation_step.output = "Code generated successfully"
+        elif generated_code:
+            # If we have generated_code but no Python code, show the full response
+            code_generation_step.input = generated_code
+            code_generation_step.output = "Response generated"
         else:
             code_generation_step.input = final_agent_response or "Agent response received"
             code_generation_step.output = "Response generated"
@@ -496,21 +596,29 @@ async def on_message(message: cl.Message):
 async def on_settings_update(settings: Dict[str, Any]):
     """Handle settings updates"""
     session = get_user_session()
+    needs_reinit = False
     
     if "gtfs_feed" in settings:
         session["gtfs_feed"] = settings["gtfs_feed"]
-        initialize_components(session)
+        needs_reinit = True
     
     if "model" in settings:
         session["model"] = settings["model"]
+        # If agent exists, update model without full reinit
         if session.get("transit_agent"):
             session["transit_agent"].model = settings["model"]
             session["transit_agent"].llm = session["transit_agent"]._get_llm()
+        else:
+            needs_reinit = True
     
     if "allow_viz" in settings:
         session["allow_viz"] = settings["allow_viz"]
-        initialize_components(session)
+        needs_reinit = True
     
     if "retry_code" in settings:
         session["retry_code"] = settings["retry_code"]
+    
+    # Reinitialize components if needed
+    if needs_reinit:
+        await initialize_components(session)
 

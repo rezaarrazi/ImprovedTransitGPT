@@ -147,6 +147,10 @@ cython_debug/
 *.sublime-project
 *.sublime-workspace
 
+# Cursor
+.cursor/
+.files/
+
 # PyCharm
 .idea/
 
