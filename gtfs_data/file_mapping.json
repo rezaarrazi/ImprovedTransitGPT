@@ -1,0 +1,67 @@
+{
+  "SFMTA": {
+    "file_loc": "gtfs_data/San Francisco-San Francisco Municipal Transportation Agency (SFMTA, Muni)-CA/gtfs.zip",
+    "distance_unit": "m",
+    "pickle_loc": "gtfs_data/feed_pickles/SFMTA_gtfs_loader.pkl"
+  },
+  "CUMTD": {
+    "file_loc": "gtfs_data/Urbana-Champaign Urbana Mass Transit District (MTD)-IL/gtfs_mod.zip",
+    "distance_unit": "m",
+    "pickle_loc": "gtfs_data/feed_pickles/CUMTD_gtfs_loader.pkl"
+  },
+  "RTD": {
+    "file_loc": "gtfs_data/Denver-Regional Transportation District (RTD)-CO/gtfs.zip",
+    "distance_unit": "m",
+    "pickle_loc": "gtfs_data/feed_pickles/RTD_gtfs_loader.pkl"
+  },
+  "DART": {
+    "file_loc": "gtfs_data/Dallas-Dallas Area Rapid Transit (DART)-TX/gtfs.zip",
+    "distance_unit": "km",
+    "pickle_loc": "gtfs_data/feed_pickles/DART_gtfs_loader.pkl"
+  },
+  "CTA": {
+    "file_loc": "gtfs_data/Chicago-Chicago Transit Authority (CTA)-IL/gtfs.zip",
+    "distance_unit": "ft",
+    "pickle_loc": "gtfs_data/feed_pickles/CTA_gtfs_loader.pkl"
+  },
+  "MBTA": {
+    "file_loc": "gtfs_data/Boston-Massachusetts Bay Transportation Authority (MBTA)-MA/gtfs.zip",
+    "distance_unit": "m",
+    "pickle_loc": "gtfs_data/feed_pickles/MBTA_gtfs_loader.pkl"
+  },
+  "SDMTS": {
+    "file_loc": "gtfs_data/San Diego-San Diego International Airport, Metropolitan Transit System (MTS)-CA/gtfs.zip",
+    "distance_unit": "km",
+    "pickle_loc": "gtfs_data/feed_pickles/SDMTS_gtfs_loader.pkl"
+  },
+  "MARTA": {
+    "file_loc": "gtfs_data/Atlanta-Metropolitan Atlanta Rapid Transit Authority (MARTA)-GA/gtfs.zip",
+    "distance_unit": "km",
+    "pickle_loc": "gtfs_data/feed_pickles/MARTA_gtfs_loader.pkl"
+  },
+  "MDT": {
+    "file_loc": "gtfs_data/Miami-Miami-Dade Transit-FL/gtfs.zip",
+    "distance_unit": "km",
+    "pickle_loc": "gtfs_data/feed_pickles/MDT_gtfs_loader.pkl"
+  },
+  "StarTran": {
+    "file_loc": "gtfs_data/Lincoln-StarTran-NE/gtfs.zip",
+    "distance_unit": "m",
+    "pickle_loc": "gtfs_data/feed_pickles/StarTran_gtfs_loader.pkl"
+  },
+  "MTA(Maryland)": {
+    "file_loc": "gtfs_data/Maryland-Maryland Transit Administration-Local Bus-MD/gtfs.zip",
+    "distance_unit": "km",
+    "pickle_loc": "gtfs_data/feed_pickles/MTA(Maryland)_gtfs_loader.pkl"
+  },
+  "VTA": {
+    "file_loc": "gtfs_data/San Jose-Santa Clara Valley Transportation Authority (VTA)-CA/gtfs.zip",
+    "distance_unit": "km",
+    "pickle_loc": "gtfs_data/feed_pickles/VTA_gtfs_loader.pkl"
+  },
+  "AC Transit": {
+    "file_loc": "gtfs_data/Oakland-Alameda-Contra Costa Transit District (AC Transit)-CA/gtfs.zip",
+    "distance_unit": "m",
+    "pickle_loc": "gtfs_data/feed_pickles/AC Transit_gtfs_loader.pkl"
+  }
+}
