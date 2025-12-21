@@ -14,19 +14,63 @@ from app.prompts.templates import generate_system_prompt
 
 router = APIRouter()
 
+# In-memory session storage (in production, use Redis or database)
+# Key: session_id (from request header or query param), Value: config dict
+session_configs: Dict[str, Dict[str, Any]] = {}
+
+# Cache for GTFS loaders per session (key: (session_id, gtfs_feed), value: GTFSLoader)
+# This avoids reloading GTFS feeds on every request
+gtfs_loader_cache: Dict[tuple, GTFSLoader] = {}
+
 
 class ChatRequest(BaseModel):
     message: str
-    model: str
-    gtfs_feed: str
-    allow_viz: bool = False
-    retry_code: bool = True
+    session_id: Optional[str] = None  # Optional session identifier to retrieve stored config
+    model: Optional[str] = None  # Optional if using session config
+    gtfs_feed: Optional[str] = None  # Optional if using session config
+    allow_viz: Optional[bool] = None
+    retry_code: Optional[bool] = None
+    supervisor_model: Optional[str] = None
+    summary_model: Optional[str] = None
+    moderation_model: Optional[str] = None
+    gbfs_url: Optional[str] = None
+
+
+class ConfigRequest(BaseModel):
+    """Configuration update request from Chainlit"""
+    session_id: Optional[str] = None  # Optional session identifier
+    gtfs_feed: Optional[str] = None
+    model: Optional[str] = None
+    supervisor_model: Optional[str] = None
+    summary_model: Optional[str] = None
+    moderation_model: Optional[str] = None
+    allow_viz: Optional[bool] = None
+    retry_code: Optional[bool] = None
+    gbfs_url: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
     response: str
     code_output: Optional[Dict[str, Any]] = None
     success: bool
+    error: Optional[str] = None
+
+
+class ConfigResponse(BaseModel):
+    success: bool
+    message: str
+    error: Optional[str] = None
+
+
+class GTFSInitRequest(BaseModel):
+    """Request to initialize GTFS loader for a session"""
+    session_id: str
+    gtfs_feed: str
+
+
+class GTFSInitResponse(BaseModel):
+    success: bool
+    message: str
     error: Optional[str] = None
 
 
@@ -40,6 +84,157 @@ async def get_feeds():
 async def get_models():
     """Get list of available LLM models"""
     return {"models": AVAILABLE_LLMS}
+
+
+@router.post("/config", response_model=ConfigResponse)
+async def update_config(request: ConfigRequest):
+    """
+    Update configuration settings.
+    This endpoint validates and stores configuration from Chainlit UI.
+    """
+    try:
+        # Validate GTFS feed if provided
+        if request.gtfs_feed and request.gtfs_feed not in FILE_MAPPING:
+            return ConfigResponse(
+                success=False,
+                message="Invalid GTFS feed",
+                error=f"GTFS feed '{request.gtfs_feed}' not found. Available feeds: {list(FILE_MAPPING.keys())}"
+            )
+        
+        # Validate model if provided
+        if request.model and request.model not in AVAILABLE_LLMS:
+            return ConfigResponse(
+                success=False,
+                message="Invalid model",
+                error=f"Model '{request.model}' not available. Available models: {AVAILABLE_LLMS}"
+            )
+        
+        # Validate other models if provided
+        if request.supervisor_model and request.supervisor_model not in AVAILABLE_LLMS:
+            return ConfigResponse(
+                success=False,
+                message="Invalid supervisor model",
+                error=f"Supervisor model '{request.supervisor_model}' not available."
+            )
+        
+        if request.summary_model and request.summary_model not in AVAILABLE_LLMS:
+            return ConfigResponse(
+                success=False,
+                message="Invalid summary model",
+                error=f"Summary model '{request.summary_model}' not available."
+            )
+        
+        if request.moderation_model and request.moderation_model not in AVAILABLE_LLMS:
+            return ConfigResponse(
+                success=False,
+                message="Invalid moderation model",
+                error=f"Moderation model '{request.moderation_model}' not available."
+            )
+        
+        # Store configuration for session if session_id provided
+        if request.session_id:
+            # Update or create session config
+            if request.session_id not in session_configs:
+                session_configs[request.session_id] = {}
+            
+            # Check if GTFS feed is changing for this session
+            old_gtfs_feed = session_configs[request.session_id].get("gtfs_feed")
+            
+            # Update only provided fields
+            if request.gtfs_feed is not None:
+                session_configs[request.session_id]["gtfs_feed"] = request.gtfs_feed
+                
+                # If GTFS feed changed, invalidate old loader cache entries for this session
+                if old_gtfs_feed and old_gtfs_feed != request.gtfs_feed:
+                    old_cache_key = (request.session_id, old_gtfs_feed)
+                    if old_cache_key in gtfs_loader_cache:
+                        del gtfs_loader_cache[old_cache_key]
+            if request.model is not None:
+                session_configs[request.session_id]["model"] = request.model
+            if request.supervisor_model is not None:
+                session_configs[request.session_id]["supervisor_model"] = request.supervisor_model
+            if request.summary_model is not None:
+                session_configs[request.session_id]["summary_model"] = request.summary_model
+            if request.moderation_model is not None:
+                session_configs[request.session_id]["moderation_model"] = request.moderation_model
+            if request.allow_viz is not None:
+                session_configs[request.session_id]["allow_viz"] = request.allow_viz
+            if request.retry_code is not None:
+                session_configs[request.session_id]["retry_code"] = request.retry_code
+            if request.gbfs_url is not None:
+                session_configs[request.session_id]["gbfs_url"] = request.gbfs_url
+        
+        # Configuration is valid (settings are applied per-request in chat/stream)
+        # This endpoint validates and optionally stores the configuration
+        return ConfigResponse(
+            success=True,
+            message="Configuration validated successfully" + (f" and stored for session {request.session_id}" if request.session_id else "")
+        )
+    
+    except Exception as e:
+        return ConfigResponse(
+            success=False,
+            message="Error validating configuration",
+            error=str(e)
+        )
+
+
+@router.post("/gtfs/init", response_model=GTFSInitResponse)
+async def init_gtfs(request: GTFSInitRequest):
+    """
+    Initialize GTFS loader for a session.
+    This endpoint loads and caches the GTFS feed so it doesn't need to be reloaded on every message.
+    """
+    try:
+        # Validate feed exists
+        if request.gtfs_feed not in FILE_MAPPING:
+            return GTFSInitResponse(
+                success=False,
+                message="Invalid GTFS feed",
+                error=f"GTFS feed '{request.gtfs_feed}' not found. Available feeds: {list(FILE_MAPPING.keys())}"
+            )
+        
+        # Get feed info from FILE_MAPPING
+        feed_info = FILE_MAPPING[request.gtfs_feed]
+        
+        # Check if loader already exists in cache
+        cache_key = (request.session_id, request.gtfs_feed)
+        if cache_key in gtfs_loader_cache:
+            return GTFSInitResponse(
+                success=True,
+                message=f"GTFS feed '{request.gtfs_feed}' already loaded for session {request.session_id}"
+            )
+        
+        # Initialize new loader
+        loader = GTFSLoader(
+            gtfs=request.gtfs_feed,
+            gtfs_path=feed_info["file_loc"],
+            distance_unit=feed_info["distance_unit"],
+        )
+        
+        if not loader.load_feed():
+            return GTFSInitResponse(
+                success=False,
+                message="Failed to load GTFS feed",
+                error=f"Failed to load GTFS feed: {request.gtfs_feed}"
+            )
+        
+        loader.load_all_tables()
+        
+        # Cache the loader for this session
+        gtfs_loader_cache[cache_key] = loader
+        
+        return GTFSInitResponse(
+            success=True,
+            message=f"GTFS feed '{request.gtfs_feed}' loaded and cached successfully for session {request.session_id}"
+        )
+    
+    except Exception as e:
+        return GTFSInitResponse(
+            success=False,
+            message="Error initializing GTFS feed",
+            error=str(e)
+        )
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -60,90 +255,211 @@ async def chat_stream(request: ChatRequest):
     Use this to inspect the event structure in Postman or other HTTP clients.
     """
     
-    def recursive_serialize(obj, max_depth=3, current_depth=0):
+    def recursive_serialize(obj, max_depth=5, current_depth=0):
         """Recursively serialize objects to JSON-serializable format"""
         if current_depth > max_depth:
             return str(obj)
-            
+        
+        # Handle basic types
+        if isinstance(obj, (str, int, float, bool)) or obj is None:
+            return obj
+        
+        # Handle dicts
         if isinstance(obj, dict):
             return {k: recursive_serialize(v, max_depth, current_depth + 1) for k, v in obj.items()}
-        elif isinstance(obj, list):
-            return [recursive_serialize(item, max_depth, current_depth + 1) for item in obj]
-        elif isinstance(obj, (str, int, float, bool, type(None))):
-            return obj
-        elif hasattr(obj, 'content'):
-            # Handle message chunks and similar objects
-            try:
-                content = obj.content
-                return {
-                    "type": type(obj).__name__,
-                    "content": recursive_serialize(content, max_depth, current_depth + 1),
-                    "repr": str(obj)[:200]
-                }
-            except Exception:
-                return {"type": type(obj).__name__, "repr": str(obj)[:200]}
-        elif hasattr(obj, '__dict__'):
-            return {
-                "type": type(obj).__name__,
-                "dict": recursive_serialize(obj.__dict__, max_depth, current_depth + 1),
-                "repr": str(obj)[:200]
+        
+        # Handle lists/tuples
+        if isinstance(obj, (list, tuple)):
+            return [recursive_serialize(v, max_depth, current_depth + 1) for v in obj]
+        
+        # Handle objects with .content or .name (like AIMessageChunk, ToolMessage, etc.)
+        if hasattr(obj, "content") or hasattr(obj, "name"):
+            result = {}
+            if hasattr(obj, "content"):
+                result["content"] = recursive_serialize(getattr(obj, "content"), max_depth, current_depth + 1)
+            if hasattr(obj, "name"):
+                result["name"] = recursive_serialize(getattr(obj, "name"), max_depth, current_depth + 1)
+            # Add any other relevant attributes
+            for attr in ["additional_kwargs", "id", "tool_calls", "tool_call_chunks", "response_metadata", "tool_call_id", "args", "type"]:
+                if hasattr(obj, attr):
+                    result[attr] = recursive_serialize(getattr(obj, attr), max_depth, current_depth + 1)
+            return result
+        
+        # Handle objects with __dict__ (custom classes)
+        if hasattr(obj, "__dict__"):
+            return {k: recursive_serialize(v, max_depth, current_depth + 1) for k, v in obj.__dict__.items() if not k.startswith("_")}
+        
+        # Fallback: string representation
+        return str(obj)
+    
+    def filter_event_for_frontend(event):
+        """
+        Filter events to only include what's needed for the frontend.
+        This reduces payload size and focuses on relevant events.
+        """
+        if not isinstance(event, dict):
+            return event
+        
+        event_type = event.get("event", "")
+        event_name = event.get("name", "")
+        metadata = event.get("metadata", {})
+        langgraph_node = metadata.get("langgraph_node", "")
+        
+        # Always include summary_agent events (needed for streaming)
+        if langgraph_node == "summary_agent":
+            # Keep full event but simplify metadata
+            filtered_event = {
+                "event": event_type,
+                "name": event_name,
+                "data": event.get("data", {}),
+                "metadata": {
+                    "langgraph_node": langgraph_node,
+                    "langgraph_step": metadata.get("langgraph_step"),
+                },
             }
-        else:
-            return {"type": type(obj).__name__, "repr": str(obj)[:200]}
+            # Add run_id if present (useful for tracking)
+            if "run_id" in event:
+                filtered_event["run_id"] = event["run_id"]
+            return filtered_event
+        
+        # Include final state events (for visualization and final results)
+        if event_type == "on_chain_end" and (event_name == "__end__" or not langgraph_node):
+            # Keep essential data for final state
+            filtered_event = {
+                "event": event_type,
+                "name": event_name,
+                "data": {
+                    "output": event.get("data", {}).get("output", {})
+                },
+                "metadata": {
+                    "langgraph_node": langgraph_node,
+                },
+            }
+            return filtered_event
+        
+        # Filter out verbose events from other agents (keep only essential info)
+        # For moderation, supervisor, and other agents, only keep completion events
+        if event_type == "on_chain_end":
+            # Keep minimal info for other agent completions
+            filtered_event = {
+                "event": event_type,
+                "name": event_name,
+                "metadata": {
+                    "langgraph_node": langgraph_node,
+                },
+            }
+            # Only include output if it's small (avoid large tool outputs)
+            output = event.get("data", {}).get("output", {})
+            if isinstance(output, dict) and len(str(output)) < 1000:
+                filtered_event["data"] = {"output": output}
+            return filtered_event
+        
+        # Filter out streaming events from non-summary agents (too verbose)
+        if event_type in ["on_chat_model_stream", "on_tool_start", "on_tool_end", "on_chain_start"]:
+            # Only keep if it's from summary_agent (already handled above)
+            # or if it's a critical event
+            if langgraph_node in ["summary_agent"]:
+                return event
+            # Skip verbose streaming from other agents
+            return None
+        
+        # Keep other events but simplify them
+        filtered_event = {
+            "event": event_type,
+            "name": event_name,
+            "metadata": {
+                "langgraph_node": langgraph_node,
+            },
+        }
+        return filtered_event
     
     async def event_generator():
         try:
-            # Validate feed exists
-            if request.gtfs_feed not in FILE_MAPPING:
+            # Get configuration from session or request
+            config = {}
+            if request.session_id and request.session_id in session_configs:
+                # Merge session config with request (request takes precedence)
+                config = session_configs[request.session_id].copy()
+            
+            # Override with request values if provided
+            gtfs_feed = request.gtfs_feed or config.get("gtfs_feed")
+            model = request.model or config.get("model")
+            allow_viz = request.allow_viz if request.allow_viz is not None else config.get("allow_viz", False)
+            retry_code = request.retry_code if request.retry_code is not None else config.get("retry_code", True)
+            supervisor_model = request.supervisor_model or config.get("supervisor_model")
+            summary_model = request.summary_model or config.get("summary_model")
+            moderation_model = request.moderation_model or config.get("moderation_model")
+            gbfs_url = request.gbfs_url or config.get("gbfs_url")
+            
+            # Validate required fields
+            if not gtfs_feed:
                 error_event = {
                     "event": "error",
-                    "error": f"GTFS feed '{request.gtfs_feed}' not found. Available feeds: {list(FILE_MAPPING.keys())}",
+                    "error": "GTFS feed is required. Please provide it in the request or configure it via /api/config",
                     "error_type": "ValueError"
                 }
                 yield f"{json.dumps(error_event)}\n"
                 return
             
-            # Get feed info from FILE_MAPPING
-            feed_info = FILE_MAPPING[request.gtfs_feed]
-            
-            # Initialize components (same as Chainlit does)
-            loader = GTFSLoader(
-                gtfs=request.gtfs_feed,
-                gtfs_path=feed_info["file_loc"],
-                distance_unit=feed_info["distance_unit"],
-            )
-            
-            if not loader.load_feed():
+            if not model:
                 error_event = {
                     "event": "error",
-                    "error": f"Failed to load GTFS feed: {request.gtfs_feed}",
-                    "error_type": "LoadError"
+                    "error": "Model is required. Please provide it in the request or configure it via /api/config",
+                    "error_type": "ValueError"
                 }
                 yield f"{json.dumps(error_event)}\n"
                 return
             
-            loader.load_all_tables()
+            # Validate feed exists
+            if gtfs_feed not in FILE_MAPPING:
+                error_event = {
+                    "event": "error",
+                    "error": f"GTFS feed '{gtfs_feed}' not found. Available feeds: {list(FILE_MAPPING.keys())}",
+                    "error_type": "ValueError"
+                }
+                yield f"{json.dumps(error_event)}\n"
+                return
+            
+            # Get GTFS loader from cache (must be initialized via /api/gtfs/init first)
+            # Use session_id if provided, otherwise use a default key
+            cache_key = (request.session_id or "default", gtfs_feed)
+            
+            if cache_key not in gtfs_loader_cache:
+                error_event = {
+                    "event": "error",
+                    "error": f"GTFS feed '{gtfs_feed}' not initialized for session. Please call /api/gtfs/init first.",
+                    "error_type": "NotInitializedError"
+                }
+                yield f"{json.dumps(error_event)}\n"
+                return
+            
+            # Reuse cached loader
+            loader = gtfs_loader_cache[cache_key]
             
             code_executor = CodeExecutor(FILE_MAPPING, current_loader=loader)
             memory = CheckpointMemory()
             
             system_prompt = generate_system_prompt(
                 loader=loader,
-                allow_viz=request.allow_viz,
+                allow_viz=allow_viz,
             )
             
             # Get max retries from request
-            max_retries = 3 if request.retry_code else 0
+            max_retries = 3 if retry_code else 0
             
             multi_agent_graph = MultiAgentGraph(
-                model=request.model,
+                model=model,
                 system_prompt=system_prompt,
                 code_executor=code_executor,
-                allow_viz=request.allow_viz,
+                allow_viz=allow_viz,
+                summary_model=summary_model,
+                supervisor_model=supervisor_model,
+                moderation_model=moderation_model,
                 max_retries=max_retries,
+                gbfs_url=gbfs_url,
             )
             
-            # Stream events (same as Chainlit does)
+            # Stream events with filtering for frontend
             event_count = 0
             async for event in multi_agent_graph.astream_events(request.message):
                 event_count += 1
@@ -151,11 +467,18 @@ async def chat_stream(request: ChatRequest):
                 # Serialize event for JSON output
                 serializable_event = recursive_serialize(event)
                 
+                # Filter event for frontend (reduce payload size)
+                filtered_event = filter_event_for_frontend(serializable_event)
+                
+                # Skip filtered out events (None)
+                if filtered_event is None:
+                    continue
+                
                 # Add event number for easier debugging
-                serializable_event["_event_number"] = event_count
+                filtered_event["_event_number"] = event_count
                 
                 # Yield as JSON line
-                yield f"{json.dumps(serializable_event, default=str)}\n"
+                yield f"{json.dumps(filtered_event, default=str)}\n"
                 await asyncio.sleep(0)  # Yield control
                 
         except Exception as e:

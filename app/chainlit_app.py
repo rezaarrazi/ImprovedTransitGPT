@@ -17,13 +17,9 @@ import time
 import logging
 import json
 from typing import Dict, Any
-from app.core.gtfs_loader import GTFSLoader
-from app.core.code_executor import CodeExecutor
+import httpx
 from app.core.memory import CheckpointMemory
 from app.core.visualization import VisualizationHandler
-from app.agents.multi_agent_graph import MultiAgentGraph
-from app.agents.moderation_agent import ModerationAgent
-from app.prompts.templates import generate_system_prompt
 from app.utils.constants import (
     FILE_MAPPING,
     AVAILABLE_LLMS,
@@ -33,7 +29,6 @@ from app.utils.constants import (
     SUMMARY_LLM,
     MODERATION_LLM,
 )
-from app.prompts.system_prompts import MODERATION_LLM_BLOCK_RESPONSE
 from langchain_core.messages import HumanMessage, SystemMessage
 
 
@@ -61,62 +56,41 @@ def get_user_session() -> Dict[str, Any]:
             "allow_viz": False,
             "retry_code": True,
             "gbfs_url": DEFAULT_GBFS_URL,
-            "loader": None,
-            "code_executor": None,
             "memory": CheckpointMemory(),
-            "multi_agent_graph": None,
         }
     return user_sessions[user_id]
 
 
-async def initialize_components(session: Dict[str, Any]):
-    """Initialize GTFS loader and code executor"""
-    gtfs_feed = session["gtfs_feed"]
-    if not gtfs_feed or gtfs_feed not in FILE_MAPPING:
-        return False
-    
-    feed_info = FILE_MAPPING[gtfs_feed]
-    
-    # Load GTFS feed
+async def init_gtfs_feed(session_id: str, gtfs_feed: str) -> bool:
+    """
+    Initialize GTFS feed for a session via API.
+    Returns True if successful, False otherwise.
+    """
     try:
-        loader = GTFSLoader(
-            gtfs=gtfs_feed,
-            gtfs_path=feed_info["file_loc"],
-            distance_unit=feed_info["distance_unit"],
-        )
-        if not loader.load_feed():
-            return False
+        api_base_url = os.getenv("API_BASE_URL", "http://localhost:8000")
+        api_url = f"{api_base_url}/api/gtfs/init"
         
-        loader.load_all_tables()
-        session["loader"] = loader
+        init_payload = {
+            "session_id": session_id,
+            "gtfs_feed": gtfs_feed,
+        }
         
-        # Initialize code executor
-        code_executor = CodeExecutor(FILE_MAPPING, current_loader=loader)
-        session["code_executor"] = code_executor
-        
-        # Generate system prompt
-        system_prompt = generate_system_prompt(loader, session["allow_viz"])
-        
-        # Get max retries from session settings
-        max_retries = 3 if session.get("retry_code", True) else 0
-        
-        # Initialize multi-agent graph
-        multi_agent_graph = MultiAgentGraph(
-            model=session["model"],
-            system_prompt=system_prompt,
-            code_executor=code_executor,
-            allow_viz=session["allow_viz"],
-            summary_model=session.get("summary_model"),
-            supervisor_model=session.get("supervisor_model"),
-            moderation_model=session.get("moderation_model"),
-            max_retries=max_retries,
-            gbfs_url=session.get("gbfs_url", DEFAULT_GBFS_URL),
-        )
-        session["multi_agent_graph"] = multi_agent_graph
-        
-        return True
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(api_url, json=init_payload)
+            if response.status_code == 200:
+                result = response.json()
+                if result.get("success"):
+                    logger.info(f"GTFS feed '{gtfs_feed}' initialized successfully for session {session_id}")
+                    return True
+                else:
+                    logger.warning(f"GTFS initialization failed: {result.get('error', 'Unknown error')}")
+                    return False
+            else:
+                error_text = await response.aread()
+                logger.error(f"GTFS initialization API request failed with status {response.status_code}: {error_text.decode()}")
+                return False
     except Exception as e:
-        await cl.Message(content=f"Error initializing components: {str(e)}").send()
+        logger.error(f"Error initializing GTFS feed: {e}", exc_info=True)
         return False
 
 
@@ -211,6 +185,8 @@ async def on_chat_start():
     
     # Initialize session with default values
     session = get_user_session()
+    user_id = cl.user_session.get("id", "default")
+    
     if default_gtfs:
         session["gtfs_feed"] = default_gtfs
     if default_model:
@@ -221,6 +197,10 @@ async def on_chat_start():
     session["allow_viz"] = False
     session["retry_code"] = True
     session["gbfs_url"] = DEFAULT_GBFS_URL
+    
+    # Initialize GTFS feed via API
+    if default_gtfs:
+        await init_gtfs_feed(user_id, default_gtfs)
 
 
 @cl.on_message
@@ -229,357 +209,157 @@ async def on_message(message: cl.Message):
     session = get_user_session()
     user_input = message.content
     
-    # Initialize components on first message
-    if not session.get("multi_agent_graph"):
-        # Initialize components
-        init_step = cl.Step(name="Initialize GTFS Feed", type="tool")
-        await init_step.__aenter__()
-        init_step.input = f"Initializing GTFS feed: {session.get('gtfs_feed', 'Unknown')}"
-        await init_step.update()
-        
-        if not await initialize_components(session):
-            init_step.output = "Error: Could not initialize GTFS feed. Please check your configuration."
-            init_step.is_error = True
-            await init_step.update()
-            await init_step.__aexit__(None, None, None)
-            return
-        
-        init_step.output = "GTFS feed initialized successfully"
-        await init_step.update()
-        await init_step.__aexit__(None, None, None)
-    
-    # Step 1: Moderation
-    moderation_step = cl.Step(name="Moderation", type="tool")
-    await moderation_step.__aenter__()
-    moderation_step.input = f"Checking query: {user_input}"
-    await moderation_step.update()
-    
-    moderation_agent = ModerationAgent(model=session.get("moderation_model"))
-    is_allowed = await moderation_agent.check(user_input)
-    
-    if not is_allowed:
-        moderation_step.output = "Query blocked"
-        moderation_step.is_error = True
-        await moderation_step.update()
-        await moderation_step.__aexit__(None, None, None)
-        await cl.Message(content=MODERATION_LLM_BLOCK_RESPONSE).send()
-        return
-    
-    moderation_step.output = "Query allowed"
-    await moderation_step.update()
-    await moderation_step.__aexit__(None, None, None)
-    
-    # Step 2: Code Generation and Execution
-    code_generation_step = cl.Step(name="Generating Code", type="tool")
-    await code_generation_step.__aenter__()
-    
-    multi_agent_graph = session["multi_agent_graph"]
-    generated_code = ""
-    final_agent_response = ""
-    execution_result = None
-    gtfs_result = None
-    
+    # Stream multi-agent graph events via API (validation and initialization handled by API)
     try:
-        # Stream agent events and capture final response
-        logger.debug(f"Starting to stream events for user input: {user_input[:100]}")
-        event_count = 0
+        # Get API base URL from environment or use default
+        api_base_url = os.getenv("API_BASE_URL", "http://localhost:8000")
+        api_url = f"{api_base_url}/api/chat/stream"
         
-        # Get chat history
-        chat_history = session["memory"].get_messages()
+        # Get session settings for API request
+        gtfs_feed = session.get("gtfs_feed", "SFMTA")
+        model = session.get("model", DEFAULT_MAIN_LLM)
+        allow_viz = session.get("allow_viz", False)
+        retry_code = session.get("retry_code", True)
         
-        async for event in multi_agent_graph.astream_events(user_input, messages=chat_history):
-            event_count += 1
-            event_type = event.get("event", "")
-            event_name = event.get("name", "")
-            
-            # Log all events for debugging
-            logger.debug(f"Event #{event_count}: type={event_type}, name={event_name}")
-            logger.debug(f"Event keys: {list(event.keys())}")
-            
-            # Log full event structure for first few events
-            if event_count <= 5:
-                try:
-                    event_str = json.dumps(event, default=str, indent=2)
-                    logger.debug(f"Event #{event_count} full structure:\n{event_str[:500]}")
-                except Exception as e:
-                    logger.debug(f"Could not serialize event #{event_count}: {e}")
-            
-            # Handle LLM streaming - check multiple event types like aio-ai-rag
-            # Note: LangGraph uses "on_chat_model_stream" for streaming
-            if event_type == "on_chat_model_stream" or event_type == "on_llm_stream" or event_type == "llm":
-                logger.debug(f"LLM stream event detected: {event_type}")
-                # Extract content from different possible locations
-                data = event.get("data", {})
+        # Initialize summary message for streaming
+        summary_msg = cl.Message(content="")
+        await summary_msg.send()
+        
+        # Track results for visualization
+        gtfs_result = None
+        gbfs_result = None
+        summary_result = ""
+        full_summary = ""
+        
+        # Get session ID for API request
+        user_id = cl.user_session.get("id", "default")
+        
+        # Prepare API request payload
+        request_payload = {
+            "message": user_input,
+            "session_id": user_id,
+            "model": model,
+            "gtfs_feed": gtfs_feed,
+            "allow_viz": allow_viz,
+            "retry_code": retry_code,
+            "supervisor_model": session.get("supervisor_model"),
+            "summary_model": session.get("summary_model"),
+            "moderation_model": session.get("moderation_model"),
+            "gbfs_url": session.get("gbfs_url", DEFAULT_GBFS_URL),
+        }
+        
+        # Stream events from API and capture summary as it's generated
+        logger.debug(f"Calling API: {api_url} with payload: {request_payload}")
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            async with client.stream("POST", api_url, json=request_payload) as response:
+                if response.status_code != 200:
+                    error_text = await response.aread()
+                    raise Exception(f"API request failed with status {response.status_code}: {error_text.decode()}")
                 
-                # Log full data structure for first few LLM events
-                if event_count <= 3:
-                    try:
-                        # Try to serialize, but handle non-serializable objects
-                        def safe_serialize(obj):
-                            if hasattr(obj, '__dict__'):
-                                return str(obj)
-                            return obj
-                        data_str = json.dumps(data, default=safe_serialize, indent=2)
-                        logger.debug(f"LLM event #{event_count} data structure:\n{data_str[:2000]}")
-                    except Exception as e:
-                        logger.debug(f"Could not serialize data: {e}, data type: {type(data)}")
-                        # Try to get string representation
-                        logger.debug(f"Data repr: {repr(data)[:500]}")
-                
-                chunk = data.get("chunk")
-                
-                # Log chunk details
-                if event_count <= 3:
-                    logger.debug(f"Chunk type: {type(chunk)}, chunk repr: {repr(chunk)[:300] if chunk else 'None'}")
-                    if chunk:
-                        logger.debug(f"Chunk dir: {[x for x in dir(chunk) if not x.startswith('_')][:20]}")
-                
-                # Try multiple ways to extract content
-                content = None
-                
-                # Method 1: chunk is an object with content attribute (AIMessageChunk, etc.)
-                if chunk and hasattr(chunk, 'content'):
-                    try:
-                        content = chunk.content
-                        # Content can be empty string during streaming, which is normal
-                        if content is not None:  # Allow empty strings
-                            logger.debug(f"Method 1 (object.content): content length={len(content) if content else 0}")
-                    except Exception as e:
-                        logger.debug(f"Error getting chunk.content: {e}")
-                
-                # Method 2: chunk is a dict with content/text
-                if not content and isinstance(chunk, dict):
-                    content = chunk.get("content") or chunk.get("text") or chunk.get("delta", {}).get("content")
-                    if content:
-                        logger.debug(f"Method 2 (dict): content={content[:50]}")
-                
-                # Method 3: chunk is a string
-                if not content and isinstance(chunk, str):
-                    content = chunk
-                    logger.debug(f"Method 3 (string): content={content[:50]}")
-                
-                # Method 4: content directly in data
-                if not content:
-                    content = data.get("content") or data.get("text")
-                    if content:
-                        logger.debug(f"Method 4 (data.content): content={content[:50]}")
-                
-                # Method 5: content directly in event
-                if not content:
-                    content = event.get("content") or event.get("text")
-                    if content:
-                        logger.debug(f"Method 5 (event.content): content={content[:50]}")
-                
-                # Method 6: Check for delta structure (some LLMs use this)
-                if not content and isinstance(data.get("delta"), dict):
-                    content = data["delta"].get("content") or data["delta"].get("text")
-                    if content:
-                        logger.debug(f"Method 6 (delta): content={content[:50]}")
-                
-                # Method 7: Try to get content from chunk if it's a message-like object
-                if not content and chunk:
-                    # Try common message attributes
-                    for attr in ['text', 'message', 'response', 'output']:
-                        if hasattr(chunk, attr):
-                            try:
-                                val = getattr(chunk, attr)
-                                if val and isinstance(val, str):
-                                    content = val
-                                    logger.debug(f"Method 7 (chunk.{attr}): content={content[:50]}")
-                                    break
-                            except Exception:
-                                pass
-                
-                # Capture content (but don't stream it - it will be shown in the tool step)
-                if content is not None:  # Allow empty strings to pass through
-                    generated_code += content
-                    final_agent_response += content
-                    if content:  # Only log non-empty content
-                        logger.debug(f"Captured token: {content[:50]}, total length: {len(generated_code)}")
-                else:
-                    # Only log warning for first few events to avoid spam
-                    if event_count <= 5:
-                        logger.warning(f"No content found in LLM stream event #{event_count}. Event keys: {list(event.keys())}, Data keys: {list(data.keys()) if isinstance(data, dict) else 'not a dict'}")
-            
-            # Handle final agent response
-            elif event_type == "on_chain_end":
-                logger.debug(f"Chain end event: name={event_name}")
-                # Capture final messages from agent
-                output_data = event.get("data", {}).get("output", {})
-                logger.debug(f"Output data type: {type(output_data)}, keys: {list(output_data.keys()) if isinstance(output_data, dict) else 'not a dict'}")
-                
-                if isinstance(output_data, dict) and "messages" in output_data:
-                    messages = output_data["messages"]
-                    logger.debug(f"Found {len(messages)} messages in output")
-                    if messages:
-                        final_msg = messages[-1]
-                        logger.debug(f"Final message type: {type(final_msg)}")
-                        
-                        # Extract content from message (could be object or string)
-                        msg_content = None
-                        if isinstance(final_msg, str):
-                            # Message is serialized as string, extract content
-                            # Format: "content='...' additional_kwargs={} ..." or just the content itself
-                            import re
-                            # Try multiple patterns to extract content
-                            # Pattern 1: content='...' (with escaped quotes)
-                            content_match = re.search(r"content='((?:[^'\\]|\\.)*)'", final_msg)
-                            if content_match:
-                                # Unescape the content
-                                import codecs
-                                msg_content = codecs.decode(content_match.group(1), 'unicode_escape')
-                            else:
-                                # Pattern 2: content="..." (with double quotes)
-                                content_match = re.search(r'content="((?:[^"\\]|\\.)*)"', final_msg)
-                                if content_match:
-                                    import codecs
-                                    msg_content = codecs.decode(content_match.group(1), 'unicode_escape')
-                                else:
-                                    # Pattern 3: Check if the string itself looks like content (starts with ```python or similar)
-                                    if final_msg.strip().startswith('```') or '```python' in final_msg:
-                                        msg_content = final_msg
-                                    else:
-                                        # Fallback: try to find content= pattern more flexibly
-                                        # Look for content= followed by quoted string
-                                        match = re.search(r"content\s*=\s*['\"](.*?)['\"]", final_msg, re.DOTALL)
-                                        if match:
-                                            import codecs
-                                            msg_content = codecs.decode(match.group(1), 'unicode_escape')
-                                        else:
-                                            # Last resort: use the whole string
-                                            msg_content = final_msg
-                        elif hasattr(final_msg, 'content'):
-                            msg_content = final_msg.content
-                        elif isinstance(final_msg, dict):
-                            msg_content = final_msg.get('content', '')
-                        
-                        if msg_content:
-                            final_agent_response = msg_content
-                            logger.debug(f"Final response length: {len(final_agent_response)}")
-                            if not generated_code:
-                                generated_code = final_agent_response
-                                logger.debug(f"Set generated_code from final message")
-            
-            # Handle tool calls
-            elif event_type == "on_tool_start":
-                tool_name = event.get("name", "Unknown Tool")
-                logger.debug(f"Tool start: {tool_name}")
-                
-                # Extract tool input/arguments
-                tool_input = event.get("data", {}).get("input", {})
-                logger.debug(f"Tool input: {tool_input}")
-                
-                tool_step = cl.Step(name=tool_name, type="tool", parent_id=code_generation_step.id)
-                await tool_step.__aenter__()
-                
-                # If this is the execute_python_code tool, capture and display the code
-                if tool_name == "execute_python_code" or "execute_python_code" in str(tool_name).lower():
-                    # Extract code from tool input
-                    code_arg = ""
-                    if isinstance(tool_input, dict):
-                        code_arg = tool_input.get("code", "")
-                    elif isinstance(tool_input, str):
-                        code_arg = tool_input
+                # Parse NDJSON stream
+                buffer = ""
+                async for chunk in response.aiter_bytes():
+                    buffer += chunk.decode("utf-8", errors="ignore")
                     
-                    if code_arg:
-                        # Store the actual generated code
-                        if not generated_code or len(code_arg) > len(generated_code):
-                            generated_code = code_arg
-                            logger.debug(f"Captured generated code from tool call: {len(code_arg)} chars")
+                    # Process complete lines (NDJSON format)
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        if not line.strip():
+                            continue
                         
-                        # Display the code in the tool step input (this is what the user wants to see)
-                        # Extract Python code if it's wrapped in markdown
-                        display_code = code_arg
-                        if "```python" in code_arg:
-                            import re
-                            code_matches = re.findall(r"```python\n(.*?)```", code_arg, re.DOTALL)
-                            if code_matches:
-                                display_code = code_matches[0].strip()
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError as e:
+                            logger.warning(f"Failed to parse event JSON: {e}, line: {line[:100]}")
+                            continue
                         
-                        tool_step.input = f"```python\n{display_code}\n```"
-                        logger.debug(f"Displaying code in tool step: {len(display_code)} chars")
-                    else:
-                        tool_step.input = f"Executing {tool_name}..."
-                else:
-                    tool_step.input = f"Executing {tool_name}..."
-                    if isinstance(tool_input, dict):
-                        tool_step.input += f"\n\nInput: {json.dumps(tool_input, indent=2)[:500]}"
-                
-                await tool_step.update()
-                session["current_tool_step"] = tool_step
-            
-            elif event_type == "on_tool_end":
-                tool_name = event.get("name", "Unknown Tool")
-                logger.debug(f"Tool end: {tool_name}")
-                tool_step = session.get("current_tool_step")
-                if tool_step:
-                    output = event.get("data", {}).get("output", "")
-                    logger.debug(f"Tool output type: {type(output)}, value: {str(output)[:200]}")
-                    if isinstance(output, dict):
-                        output = output.get("content", str(output))
-                    tool_step.output = str(output)[:500]  # Limit output length
-                    await tool_step.update()
-                    await tool_step.__aexit__(None, None, None)
-                    session.pop("current_tool_step", None)
-            else:
-                # Log unhandled event types
-                logger.debug(f"Unhandled event type: {event_type}, name: {event_name}")
+                        # Process event (same logic as before)
+                        event_type = event.get("event", "")
+                        event_name = event.get("name", "")
+                        metadata = event.get("metadata", {})
+                        langgraph_node = metadata.get("langgraph_node", "")
+                        
+                        # Capture summary_result from summary_agent's on_chain_stream event
+                        # This event contains the full state with summary_result
+                        if event_type == "on_chain_stream" and langgraph_node == "summary_agent":
+                            chunk = event.get("data", {}).get("chunk", {})
+                            if isinstance(chunk, dict):
+                                summary_from_chunk = chunk.get("summary_result")
+                                if summary_from_chunk and summary_from_chunk != full_summary:
+                                    # Stream the summary (either new content or full replacement)
+                                    if not full_summary:
+                                        # First time - stream the entire summary
+                                        full_summary = summary_from_chunk
+                                        summary_msg.content = full_summary
+                                        await summary_msg.update()
+                                        logger.debug(f"Set summary from stream chunk: {len(full_summary)} chars")
+                                    elif len(summary_from_chunk) > len(full_summary):
+                                        # New content added - stream the difference
+                                        new_content = summary_from_chunk[len(full_summary):]
+                                        full_summary = summary_from_chunk
+                                        await summary_msg.stream_token(new_content)
+                                        logger.debug(f"Streamed additional {len(new_content)} chars")
+                        
+                        # Also try to capture from on_chat_model_stream events (if agent streams internally)
+                        elif event_type == "on_chat_model_stream" and langgraph_node == "summary_agent":
+                            data = event.get("data", {})
+                            chunk = data.get("chunk")
+                            
+                            # Extract content from chunk
+                            content = None
+                            if chunk and hasattr(chunk, 'content'):
+                                content = chunk.content
+                            elif isinstance(chunk, dict):
+                                content = chunk.get("content") or chunk.get("text")
+                            elif isinstance(chunk, str):
+                                content = chunk
+                            
+                            # Stream content directly to summary message
+                            if content:
+                                summary_result += content
+                                full_summary += content
+                                await summary_msg.stream_token(content)
+                                logger.debug(f"Streamed {len(content)} chars from summary agent LLM")
+                        
+                        # Capture final state when summary_agent completes
+                        elif event_type == "on_chain_end" and langgraph_node == "summary_agent":
+                            output_data = event.get("data", {}).get("output", {})
+                            if isinstance(output_data, dict):
+                                # Get summary_result from final state
+                                summary_from_state = output_data.get("summary_result")
+                                if summary_from_state:
+                                    if not full_summary:
+                                        # If we didn't stream, use the final result
+                                        full_summary = summary_from_state
+                                        summary_msg.content = full_summary
+                                        await summary_msg.update()
+                                        logger.debug(f"Set summary from final state: {len(full_summary)} chars")
+                                    elif summary_from_state != full_summary:
+                                        # Update if different
+                                        full_summary = summary_from_state
+                                        summary_msg.content = full_summary
+                                        await summary_msg.update()
+                        
+                        # Capture final state for visualization
+                        elif event_type == "on_chain_end" and (event_name == "__end__" or not langgraph_node):
+                            output_data = event.get("data", {}).get("output", {})
+                            if isinstance(output_data, dict):
+                                gtfs_result = output_data.get("gtfs_result")
+                                gbfs_result = output_data.get("gbfs_result")
+                                # Also capture summary_result if not already captured
+                                if not full_summary:
+                                    summary_from_state = output_data.get("summary_result")
+                                    if summary_from_state:
+                                        full_summary = summary_from_state
+                                        summary_msg.content = full_summary
+                                        await summary_msg.update()
+                                        logger.debug(f"Set summary from end state: {len(full_summary)} chars")
         
-        logger.debug(f"Finished streaming. Total events: {event_count}")
-        logger.debug(f"Generated code length: {len(generated_code)}, Final response length: {len(final_agent_response)}")
-        
-        # Extract Python code from generated_code if it contains markdown blocks
-        python_code = generated_code
-        if "```python" in generated_code:
-            import re
-            code_matches = re.findall(r"```python\n(.*?)```", generated_code, re.DOTALL)
-            if code_matches:
-                python_code = code_matches[0].strip()
-        
-        # Finalize code generation step - display the generated code
-        if python_code and python_code.strip():
-            # Display the Python code in the step
-            code_generation_step.input = f"```python\n{python_code}\n```"
-            code_generation_step.output = "Code generated successfully"
-        elif generated_code:
-            # If we have generated_code but no Python code, show the full response
-            code_generation_step.input = generated_code
-            code_generation_step.output = "Response generated"
-        else:
-            code_generation_step.input = final_agent_response or "Agent response received"
-            code_generation_step.output = "Response generated"
-        await code_generation_step.update()
-        await code_generation_step.__aexit__(None, None, None)
-        
-        # Get final state to extract results (run graph to completion)
-        final_state = await multi_agent_graph.run(user_input, messages=chat_history)
-        gtfs_result = final_state.get("gtfs_result")
-        gbfs_result = final_state.get("gbfs_result")
-        summary_result = final_state.get("summary_result")
-        
-        # Extract execution result from GTFS or GBFS result if available
-        result = gtfs_result or gbfs_result
-        if result and isinstance(result, dict):
-            # Check if there was an error
-            if result.get("error"):
-                execution_result = {
-                    "code_output": None,
-                    "eval_success": False,
-                    "error_message": result.get("error"),
-                }
-            else:
-                execution_result = {
-                    "code_output": result,
-                    "eval_success": True,
-                    "error_message": None,
-                }
-        
-        # Use summary result as final response
-        if summary_result:
-            final_agent_response = summary_result
+        logger.debug(f"Finished streaming. Results: gtfs_result={bool(gtfs_result)}, gbfs_result={bool(gbfs_result)}, summary_length={len(summary_result)}")
         
         # Step 3: Visualization (if applicable)
         # Handle both GTFS and GBFS results
+        result = gtfs_result or gbfs_result
         if result and isinstance(result, dict) and not result.get("error"):
             viz_data = result
             if viz_data:
@@ -614,25 +394,14 @@ async def on_message(message: cl.Message):
                             elements=[cl.Dataframe(name="data", data=element["data"])],
                         ).send()
         
-        # Step 4: Display Summary
-        summary_msg = cl.Message(content="")
-        await summary_msg.send()
-        
-        # Stream summary if available
-        if summary_result:
-            # Summary is already generated by the summary agent
-            # Stream it token by token for better UX while preserving markdown
-            full_summary = summary_result
-            # Stream character by character to preserve markdown formatting
-            # This ensures markdown syntax (like **, `, etc.) is not broken
-            for char in full_summary:
-                await summary_msg.stream_token(char)
-        else:
-            # Fallback if no summary
-            fallback_content = final_agent_response or "Response generated successfully."
-            summary_msg.content = fallback_content
+        # Check if we got a summary, show error if not
+        if not full_summary:
+            error_content = "Error: No summary was generated. The agent may have failed to produce a response."
+            summary_msg.content = error_content
             await summary_msg.update()
-            full_summary = fallback_content
+            logger.error("No summary was generated from the API stream")
+            # Don't update memory with error message
+            return
         
         # Update memory
         session["memory"].add_message("user", user_input)
@@ -646,43 +415,70 @@ async def on_message(message: cl.Message):
 
 @cl.on_settings_update
 async def on_settings_update(settings: Dict[str, Any]):
-    """Handle settings updates"""
+    """Handle settings updates and sync with API"""
     session = get_user_session()
-    needs_reinit = False
+    user_id = cl.user_session.get("id", "default")
     
+    # Track if GTFS feed changed
+    gtfs_feed_changed = False
+    old_gtfs_feed = session.get("gtfs_feed")
+    
+    # Update local session
     if "gtfs_feed" in settings:
-        session["gtfs_feed"] = settings["gtfs_feed"]
-        needs_reinit = True
+        new_gtfs_feed = settings["gtfs_feed"]
+        if new_gtfs_feed != old_gtfs_feed:
+            gtfs_feed_changed = True
+        session["gtfs_feed"] = new_gtfs_feed
     
     if "model" in settings:
         session["model"] = settings["model"]
-        # Model change requires full reinit for multi-agent graph
-        needs_reinit = True
     
     if "supervisor_model" in settings:
         session["supervisor_model"] = settings["supervisor_model"]
-        needs_reinit = True
     
     if "summary_model" in settings:
         session["summary_model"] = settings["summary_model"]
-        needs_reinit = True
     
     if "moderation_model" in settings:
         session["moderation_model"] = settings["moderation_model"]
-        needs_reinit = True
     
     if "allow_viz" in settings:
         session["allow_viz"] = settings["allow_viz"]
-        needs_reinit = True
     
     if "retry_code" in settings:
         session["retry_code"] = settings["retry_code"]
     
     if "gbfs_url" in settings:
         session["gbfs_url"] = settings["gbfs_url"]
-        needs_reinit = True
     
-    # Reinitialize components if needed
-    if needs_reinit:
-        await initialize_components(session)
+    # Initialize GTFS feed if it changed
+    if gtfs_feed_changed and session.get("gtfs_feed"):
+        await init_gtfs_feed(user_id, session["gtfs_feed"])
+    
+    # Send configuration update to API
+    try:
+        api_base_url = os.getenv("API_BASE_URL", "http://localhost:8000")
+        api_url = f"{api_base_url}/api/config"
+        
+        config_payload = {
+            "session_id": user_id,
+            "gtfs_feed": session.get("gtfs_feed"),
+            "model": session.get("model"),
+            "supervisor_model": session.get("supervisor_model"),
+            "summary_model": session.get("summary_model"),
+            "moderation_model": session.get("moderation_model"),
+            "allow_viz": session.get("allow_viz"),
+            "retry_code": session.get("retry_code"),
+            "gbfs_url": session.get("gbfs_url"),
+        }
+        
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(api_url, json=config_payload)
+            if response.status_code != 200:
+                result = response.json()
+                logger.warning(f"Failed to update API configuration: {result.get('error', 'Unknown error')}")
+            else:
+                logger.debug("Configuration updated successfully in API")
+    except Exception as e:
+        logger.error(f"Error updating API configuration: {e}", exc_info=True)
 
