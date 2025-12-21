@@ -514,10 +514,57 @@ async def chat_stream(request: ChatRequest):
             return simplified_event
         elif event_type == "on_chain_end":
             langgraph_node = metadata.get("langgraph_node", "")
+            
+            # Handle data - it might be a dict or list
+            data = event.get("data", {})
+            output_data = data.get("output", {}) if isinstance(data, dict) else {}
+            
+            simplified_output = {}
+            
+            if isinstance(output_data, str):
+                # Case 2: Simple string output (e.g., "supervisor")
+                simplified_output = output_data
+            elif isinstance(output_data, dict):
+                # Case 1 or 3: Dictionary output
+                if "messages" in output_data:
+                    # Case 3: Output has messages array
+                    messages = output_data.get("messages", [])
+                    simplified_messages = []
+                    for message in messages:
+                        if isinstance(message, dict):
+                            simplified_messages.append({
+                                "id": message.get("id", ""),
+                                "type": message.get("type", ""),
+                                "content": message.get("content", "")
+                            })
+                    simplified_output = {
+                        "messages": simplified_messages
+                    }
+                else:
+                    # Case 1: Output has other keys (e.g., "decision", "reason")
+                    # Simplify by keeping only essential fields
+                    simplified_output = {}
+                    for key, value in output_data.items():
+                        if key in ["decision", "reason", "next", "task"]:
+                            simplified_output[key] = value
+            elif isinstance(output_data, list):
+                # Output is directly a list of messages
+                simplified_messages = []
+                for message in output_data:
+                    if isinstance(message, dict):
+                        simplified_messages.append({
+                            "id": message.get("id", ""),
+                            "type": message.get("type", ""),
+                            "content": message.get("content", "")
+                        })
+                simplified_output = {
+                    "messages": simplified_messages
+                }
+            
             simplified_event = {
                 "event": event_type,
                 "data": {
-                    "output": event.get("data", {}).get("output", {})
+                    "output": simplified_output
                 },
                 "run_id": event.get("run_id"),
                 "metadata": {

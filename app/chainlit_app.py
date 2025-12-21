@@ -209,6 +209,9 @@ async def on_message(message: cl.Message):
     session = get_user_session()
     user_input = message.content
     
+    # Track moderation steps by run_id
+    moderation_steps: Dict[str, cl.Step] = {}
+    
     # Stream multi-agent graph events via API (validation and initialization handled by API)
     try:
         # Get API base URL from environment or use default
@@ -221,12 +224,15 @@ async def on_message(message: cl.Message):
         allow_viz = session.get("allow_viz", False)
         retry_code = session.get("retry_code", True)
         
-        # Initialize summary message for streaming
+        # Initialize summary message for streaming (but don't send it yet)
         summary_msg = cl.Message(content="")
-        await summary_msg.send()
+        # Don't send yet - wait for moderation step to be created first
         
         # Track summary for streaming
         full_summary = ""
+        
+        # Track if we've sent the summary message
+        summary_sent = False
         
         # Get session ID for API request
         user_id = cl.user_session.get("id", "default")
@@ -253,7 +259,7 @@ async def on_message(message: cl.Message):
                     error_text = await response.aread()
                     raise Exception(f"API request failed with status {response.status_code}: {error_text.decode()}")
                 
-                # Parse NDJSON stream - API only sends on_chat_model_stream events from summary_agent
+                # Parse NDJSON stream - API sends on_chat_model_stream, on_chain_start, and on_chain_end events
                 buffer = ""
                 async for chunk in response.aiter_bytes():
                     buffer += chunk.decode("utf-8", errors="ignore")
@@ -273,14 +279,69 @@ async def on_message(message: cl.Message):
                         # Handle error events
                         if event.get("event") == "error":
                             error_msg = event.get("error", "Unknown error")
+                            if not summary_sent:
+                                await summary_msg.send()
+                                summary_sent = True
                             summary_msg.content = f"Error: {error_msg}"
                             await summary_msg.update()
                             logger.error(f"API error: {error_msg}")
                             return
                         
-                        # API only streams on_chat_model_stream events from summary_agent
-                        # Extract and stream token content
-                        if event.get("event") == "on_chat_model_stream" and event.get("metadata", {}).get("langgraph_node") == "summary_agent":
+                        # Get event metadata
+                        event_type = event.get("event", "")
+                        metadata = event.get("metadata", {})
+                        langgraph_node = metadata.get("langgraph_node", "")
+                        run_id = event.get("run_id")
+                        
+                        # Handle moderation agent events
+                        if langgraph_node == "moderation_agent":
+                            if event_type == "on_chain_start":
+                                # Create Chainlit step (Step is a context manager)
+                                # We manually manage the context since start/end are in separate events
+                                step = cl.Step(
+                                    name="Moderation Agent",
+                                    type="tool",
+                                )
+                                # Enter the context manager - step is sent to client
+                                await step.__aenter__()
+                                if run_id:
+                                    moderation_steps[run_id] = step
+                                
+                            elif event_type == "on_chain_end":
+                                # Update step with output
+                                if run_id and run_id in moderation_steps:
+                                    step = moderation_steps[run_id]
+                                    data = event.get("data", {})
+                                    output = data.get("output", {})
+                                    
+                                    # Only show decision and reason
+                                    if isinstance(output, dict) and "decision" in output and "reason" in output:
+                                        decision = output.get("decision", "")
+                                        reason = output.get("reason", "")
+                                        step.output = f"**Decision:** {decision}\n\n**Reason:** {reason}"
+                                    else:
+                                        # If output doesn't have decision/reason, skip showing it
+                                        step.output = ""
+                                    
+                                    # Update the step to send output to client
+                                    await step.update()
+                                    # Exit the context manager - step is finalized
+                                    await step.__aexit__(None, None, None)
+                                    del moderation_steps[run_id]
+                                    
+                                    # Now that moderation is complete, send the summary message
+                                    # This ensures the step appears above the result
+                                    if not summary_sent:
+                                        await summary_msg.send()
+                                        summary_sent = True
+                        
+                        # Handle summary agent streaming
+                        if event_type == "on_chat_model_stream" and langgraph_node == "summary_agent":
+                            # Send summary message if not already sent (fallback in case moderation step wasn't created)
+                            if not summary_sent:
+                                await summary_msg.send()
+                                summary_sent = True
+                            
                             data = event.get("data", {})
                             chunk = data.get("chunk", {})
                             
@@ -298,7 +359,19 @@ async def on_message(message: cl.Message):
                                 full_summary += content
                                 await summary_msg.stream_token(content)
         
+        # Ensure summary message is sent even if no moderation step was created
+        if not summary_sent:
+            await summary_msg.send()
+            summary_sent = True
+        
         logger.debug(f"Finished streaming. Summary length: {len(full_summary)}")
+        
+        # Clean up any remaining moderation steps
+        for step in moderation_steps.values():
+            try:
+                await step.__aexit__(None, None, None)
+            except Exception as e:
+                logger.warning(f"Error cleaning up moderation step: {e}")
         
         # Check if we got a summary, show error if not
         if not full_summary:
@@ -317,6 +390,13 @@ async def on_message(message: cl.Message):
         logger.error(f"Error in on_message: {e}", exc_info=True)
         error_msg = cl.Message(content=f"Error: {str(e)}")
         await error_msg.send()
+        
+        # Clean up any remaining moderation steps on error
+        for step in moderation_steps.values():
+            try:
+                await step.__aexit__(None, None, None)
+            except Exception as cleanup_error:
+                logger.warning(f"Error cleaning up moderation step on error: {cleanup_error}")
 
 
 @cl.on_settings_update
