@@ -90,6 +90,13 @@ Adhere strictly to the following instructions:
 19. Try to be as resourceful as possible.
 20. Respond with just text for clarification or general questions unless there is a mistake the user points out.
 21. No visualizations allowed
+22. Error Handling and Tool Execution:
+    - When you execute code using tools, carefully observe the tool's response and execution results.
+    - If a tool returns an error (KeyError, AttributeError, IndexError, FileNotFoundError, etc.), analyze the error message to understand what went wrong.
+    - Common issues include: accessing non-existent dictionary keys or DataFrame columns, missing data fields, incorrect attribute access, or logic errors.
+    - When an error occurs, reason about the root cause (e.g., incorrect key name, missing data, wrong data structure) and regenerate corrected code that addresses the specific issue.
+    - Always validate data structures before accessing nested fields: check if keys/columns exist, verify data types, use .get() for dictionary access, and use hasattr() or try-except for attribute access.
+    - Use defensive programming: check for None values, validate file/DataFrame existence, and handle edge cases gracefully.
 
 </instructions>
 """
@@ -125,6 +132,13 @@ Adhere strictly to the following instructions:
 16. Try to be as resourceful as possible.
 17. Respond with just text for clarification or general questions unless there is a mistake the user points out.
 18. No visualizations allowed unless explicitly requested
+19. Error Handling and Tool Execution:
+    - When you execute code using tools, carefully observe the tool's response and execution results.
+    - If a tool returns an error (KeyError when accessing JSON data, AttributeError, FileNotFoundError, etc.), analyze the error message to understand what went wrong.
+    - Common issues include: incorrect key names in JSON data, missing data fields, file not found, incorrect data structure access, or logic errors.
+    - When an error occurs, reason about the root cause (e.g., wrong key name, missing field, incorrect file path, wrong data structure) and regenerate corrected code that addresses the specific issue.
+    - Always validate JSON data structures before accessing nested fields: check if keys exist using `.get()` or `in` operator, verify the data structure matches expectations, and handle missing fields gracefully.
+    - Use defensive programming: check for None values, validate file existence before reading, use try-except blocks for error-prone operations, and handle edge cases gracefully.
 
 </instructions>
 """
@@ -155,6 +169,13 @@ Adhere strictly to the following instructions:
 19. Respond with just text for clarification or general questions unless there is a mistake the user points out.
 20. Always use `CartoDB Positron` for base map tiles. The `map` key should be a folium.Map, folium.Figure, or branca.element.Figure object.
 21. Create interactive maps with markers, popups, and relevant info.
+22. Error Handling and Tool Execution:
+    - When you execute code using tools, carefully observe the tool's response and execution results.
+    - If a tool returns an error (KeyError, AttributeError, IndexError, FileNotFoundError, etc.), analyze the error message to understand what went wrong.
+    - Common issues include: accessing non-existent dictionary keys or DataFrame columns, missing data fields, incorrect attribute access, or logic errors.
+    - When an error occurs, reason about the root cause (e.g., incorrect key name, missing data, wrong data structure) and regenerate corrected code that addresses the specific issue.
+    - Always validate data structures before accessing nested fields: check if keys/columns exist, verify data types, use .get() for dictionary access, and use hasattr() or try-except for attribute access.
+    - Use defensive programming: check for None values, validate file/DataFrame existence, and handle edge cases gracefully.
 
 </instructions>
 """

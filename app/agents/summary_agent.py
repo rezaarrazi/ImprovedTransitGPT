@@ -77,20 +77,24 @@ class SummaryAgent:
         
         user_query = state.get("user_query", "")
         gtfs_result = state.get("gtfs_result", {})
+        gbfs_result = state.get("gbfs_result", {})
         messages = state.get("messages", [])
         current_task = state.get("current_task", "")
         
-        # Extract information from GTFS result
+        # Extract information from GTFS or GBFS result (use whichever is available)
         code_response = ""
         evaluation_result = None
         success = True
         error_message = None
         
-        if gtfs_result:
-            # GTFS result is structured JSON
-            answer = gtfs_result.get("answer", "")
-            additional_info = gtfs_result.get("additional_info", "")
-            error = gtfs_result.get("error")
+        # Check both GTFS and GBFS results
+        result = gtfs_result or gbfs_result
+        
+        if result:
+            # Result is structured JSON (works for both GTFS and GBFS)
+            answer = result.get("answer", "")
+            additional_info = result.get("additional_info", "")
+            error = result.get("error")
             
             # Build code response string
             code_response = f"Answer: {answer}\n"
@@ -98,14 +102,14 @@ class SummaryAgent:
                 code_response += f"Additional Info: {additional_info}\n"
             
             # Extract visualization data if present
-            evaluation_result = gtfs_result.copy()
+            evaluation_result = result.copy()
             
             if error:
                 success = False
                 error_message = error
         else:
             success = False
-            error_message = "No GTFS result available"
+            error_message = "No result available from data agents"
         
         # Summarize large evaluation results
         summarized_eval = summarize_large_output(evaluation_result, MAX_ROWS, MAX_CHARS)
