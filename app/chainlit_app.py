@@ -221,6 +221,12 @@ async def on_message(message: cl.Message):
     # Track tool results for gbfs_analyze_agent
     gbfs_analyze_results: Dict[str, str] = {}  # Key: agent run_id, Value: result content
     
+    # Track Python code executed by gtfs_agent tools
+    gtfs_agent_code: Dict[str, str] = {}  # Key: agent run_id, Value: code
+    
+    # Track tool results for gtfs_agent
+    gtfs_agent_results: Dict[str, str] = {}  # Key: agent run_id, Value: result content
+    
     # Stream multi-agent graph events via API (validation and initialization handled by API)
     try:
         # Get API base URL from environment or use default
@@ -303,37 +309,46 @@ async def on_message(message: cl.Message):
                         run_id = event.get("run_id")
                         checkpoint_ns = metadata.get("checkpoint_ns", "")
                         
-                        # Handle on_tool_start events to capture Python code for gbfs_analyze_agent
+                        # Handle on_tool_start events to capture Python code for gbfs_analyze_agent and gtfs_agent
                         if event_type == "on_tool_start":
                             tool_name = event.get("name", "")
-                            if tool_name == "execute_python_code" and "gbfs_analyze_agent" in checkpoint_ns:
+                            if tool_name == "execute_python_code":
                                 # Extract code from tool input
                                 data = event.get("data", {})
                                 tool_input = data.get("input", {})
                                 code = tool_input.get("code", "")
                                 
-                                # Match parent_ids to find the gbfs_analyze_agent run_id
+                                # Match parent_ids to find the agent run_id
                                 # The last id is the direct parent, so iterate in reverse
                                 parent_ids = event.get("parent_ids", [])
                                 agent_run_id = None
+                                agent_type = None
                                 
                                 # Look through parent_ids in reverse (last is direct parent)
                                 for parent_id in reversed(parent_ids):
-                                    if parent_id in agent_run_ids and agent_run_ids[parent_id] == "gbfs_analyze_agent":
-                                        agent_run_id = parent_id
-                                        break
+                                    if parent_id in agent_run_ids:
+                                        agent_type = agent_run_ids[parent_id]
+                                        if agent_type in ["gbfs_analyze_agent", "gtfs_agent"]:
+                                            agent_run_id = parent_id
+                                            break
                                 
-                                # If we found the gbfs_analyze_agent run_id, store the code
-                                if agent_run_id:
-                                    gbfs_analyze_code[agent_run_id] = code
-                                else:
+                                # Store code based on agent type
+                                if agent_run_id and agent_type:
+                                    if agent_type == "gbfs_analyze_agent":
+                                        gbfs_analyze_code[agent_run_id] = code
+                                    elif agent_type == "gtfs_agent":
+                                        gtfs_agent_code[agent_run_id] = code
+                                elif "gbfs_analyze_agent" in checkpoint_ns:
                                     # Fallback: store by checkpoint_ns agent ID and match later
                                     gbfs_analyze_code["_latest_gbfs_analyze"] = code
+                                elif "gtfs_agent" in checkpoint_ns:
+                                    # Fallback: store by checkpoint_ns agent ID and match later
+                                    gtfs_agent_code["_latest_gtfs_agent"] = code
                         
-                        # Handle on_tool_end events to capture tool results for gbfs_analyze_agent
+                        # Handle on_tool_end events to capture tool results for gbfs_analyze_agent and gtfs_agent
                         if event_type == "on_tool_end":
                             tool_name = event.get("name", "")
-                            if tool_name == "execute_python_code" and "gbfs_analyze_agent" in checkpoint_ns:
+                            if tool_name == "execute_python_code":
                                 # Extract tool output
                                 data = event.get("data", {})
                                 tool_output = data.get("output", {})
@@ -356,22 +371,31 @@ async def on_message(message: cl.Message):
                                     except:
                                         pass
                                 
-                                # Match parent_ids to find the gbfs_analyze_agent run_id
+                                # Match parent_ids to find the agent run_id
                                 parent_ids = event.get("parent_ids", [])
                                 agent_run_id = None
+                                agent_type = None
                                 
                                 # Look through parent_ids in reverse (last is direct parent)
                                 for parent_id in reversed(parent_ids):
-                                    if parent_id in agent_run_ids and agent_run_ids[parent_id] == "gbfs_analyze_agent":
-                                        agent_run_id = parent_id
-                                        break
+                                    if parent_id in agent_run_ids:
+                                        agent_type = agent_run_ids[parent_id]
+                                        if agent_type in ["gbfs_analyze_agent", "gtfs_agent"]:
+                                            agent_run_id = parent_id
+                                            break
                                 
-                                # Store the result
-                                if agent_run_id and result_content:
-                                    gbfs_analyze_results[agent_run_id] = result_content
+                                # Store the result based on agent type
+                                if agent_run_id and agent_type and result_content:
+                                    if agent_type == "gbfs_analyze_agent":
+                                        gbfs_analyze_results[agent_run_id] = result_content
+                                    elif agent_type == "gtfs_agent":
+                                        gtfs_agent_results[agent_run_id] = result_content
                                 elif result_content:
-                                    # Fallback: store as latest
-                                    gbfs_analyze_results["_latest_gbfs_analyze"] = result_content
+                                    # Fallback: store as latest based on checkpoint_ns
+                                    if "gbfs_analyze_agent" in checkpoint_ns:
+                                        gbfs_analyze_results["_latest_gbfs_analyze"] = result_content
+                                    elif "gtfs_agent" in checkpoint_ns:
+                                        gtfs_agent_results["_latest_gtfs_agent"] = result_content
                         
                         # Handle on_chain_start events for all agents
                         if event_type == "on_chain_start" and langgraph_node:
@@ -471,6 +495,51 @@ async def on_message(message: cl.Message):
                                     result_content = gbfs_analyze_results.pop(run_id)
                                 elif "_latest_gbfs_analyze" in gbfs_analyze_results:
                                     result_content = gbfs_analyze_results.pop("_latest_gbfs_analyze")
+                                
+                                # If no tool result, extract from AI message
+                                if not result_content and isinstance(output, dict) and "messages" in output:
+                                    messages = output.get("messages", [])
+                                    # Find the last AI message (most recent result)
+                                    for msg in reversed(messages):
+                                        if isinstance(msg, dict) and msg.get("type") == "ai":
+                                            content = msg.get("content", "")
+                                            if content and content.strip():
+                                                result_content = content
+                                                break
+                                
+                                # Add result if we found it
+                                if result_content:
+                                    if output_parts:
+                                        output_parts.append(f"**Result:**\n{result_content}")
+                                    else:
+                                        output_parts.append(result_content)
+                                
+                                step.output = "\n\n".join(output_parts) if output_parts else ""
+                            
+                            elif langgraph_node == "gtfs_agent":
+                                # Show only Python code and final result (no JSON)
+                                output_parts = []
+                                
+                                # Try to find Python code - check direct run_id match first
+                                code = None
+                                if run_id in gtfs_agent_code:
+                                    code = gtfs_agent_code.pop(run_id)
+                                elif "_latest_gtfs_agent" in gtfs_agent_code:
+                                    # Fallback: use the latest stored code
+                                    code = gtfs_agent_code.pop("_latest_gtfs_agent")
+                                
+                                # Add Python code if we found it
+                                if code:
+                                    output_parts.append(f"**Python Code:**\n```python\n{code}\n```")
+                                
+                                # Extract final AI message content (preferred) or tool result
+                                result_content = None
+                                
+                                # First, try to get result from tool output
+                                if run_id in gtfs_agent_results:
+                                    result_content = gtfs_agent_results.pop(run_id)
+                                elif "_latest_gtfs_agent" in gtfs_agent_results:
+                                    result_content = gtfs_agent_results.pop("_latest_gtfs_agent")
                                 
                                 # If no tool result, extract from AI message
                                 if not result_content and isinstance(output, dict) and "messages" in output:
