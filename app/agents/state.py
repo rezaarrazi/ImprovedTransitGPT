@@ -14,11 +14,18 @@ class AgentState(MessagesState):
     # GTFS agent result (structured JSON)
     gtfs_result: Optional[Dict[str, Any]] = None
     
+    # GBFS sub-agent results
+    gbfs_data_result: Optional[Dict[str, Any]] = None  # Files saved, paths, etc.
+    gbfs_analyze_result: Optional[Dict[str, Any]] = None  # Analysis results
+    
+    # GBFS agent result (structured JSON) - final combined result
+    gbfs_result: Optional[Dict[str, Any]] = None
+    
     # Summary agent result
     summary_result: Optional[str] = None
     
     # Next agent to route to
-    next_agent: Optional[Literal["gtfs_agent", "summary_agent", "FINISH"]] = None
+    next_agent: Optional[Literal["gtfs_agent", "gbfs_supervisor", "gbfs_data_agent", "gbfs_analyze_agent", "summary_agent", "FINISH"]] = None
     
     # Error information
     error: Optional[str] = None

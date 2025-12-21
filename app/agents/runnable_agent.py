@@ -7,7 +7,12 @@ from app.agents.multi_agent_graph import MultiAgentGraph
 from app.core.gtfs_loader import GTFSLoader
 from app.core.code_executor import CodeExecutor
 from app.prompts.templates import generate_system_prompt
-from app.utils.constants import FILE_MAPPING, AVAILABLE_LLMS
+from app.utils.constants import (
+    FILE_MAPPING,
+    AVAILABLE_LLMS,
+    DEFAULT_GBFS_URL,
+    DEFAULT_MAIN_LLM,
+)
 import os
 import logging
 
@@ -29,7 +34,7 @@ def create_graph():
     
     # Get default values
     default_gtfs = list(FILE_MAPPING.keys())[0] if FILE_MAPPING else None
-    default_model = AVAILABLE_LLMS[0] if AVAILABLE_LLMS else "gpt-4o"
+    default_model = AVAILABLE_LLMS[0] if AVAILABLE_LLMS else DEFAULT_MAIN_LLM
     allow_viz = os.getenv("ALLOW_VIZ", "false").lower() == "true"
     
     if not default_gtfs or default_gtfs not in FILE_MAPPING:
@@ -63,6 +68,9 @@ def create_graph():
     # Get max retries from environment or use default
     max_retries = int(os.getenv("MAX_RETRIES", "3"))
     
+    # Get GBFS URL from environment or use default
+    gbfs_url = os.getenv("GBFS_URL", DEFAULT_GBFS_URL)
+    
     # Create multi-agent graph
     multi_agent_graph = MultiAgentGraph(
         model=default_model,
@@ -70,6 +78,7 @@ def create_graph():
         code_executor=code_executor,
         allow_viz=allow_viz,
         max_retries=max_retries,
+        gbfs_url=gbfs_url,
     )
     
     logger.info("Multi-agent graph compiled successfully")

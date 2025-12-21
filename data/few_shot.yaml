@@ -4439,3 +4439,328 @@ example_92:
     ```
   evaluation: "{\"answer\": 22.024867017697318, \"additional_info\": {\"route_id\": \"S\", \"route_name\": \"SHUTTLE\", \"route_short_name\": \"S\", \"route_url\": \"http://www.sfmta.com/S\"}}"
   visualization: False
+
+example_gbfs_1:
+  feed: GBFS
+  question: How many bike stations are available in the system?
+  answer: |
+    ```python
+    import json
+    import requests
+    
+    # Get station information using the GBFS tool
+    station_info_json = get_station_info()
+    station_data = json.loads(station_info_json)
+    
+    # Count the number of stations
+    num_stations = station_data.get('count', len(station_data.get('stations', [])))
+    
+    result = {
+        'answer': num_stations,
+        'additional_info': f"There are {num_stations} bike stations in the system."
+    }
+    ```
+
+example_gbfs_2:
+  feed: GBFS
+  question: Find the nearest bike station to Times Square with available bikes
+  answer: |
+    ```python
+    import json
+    import math
+    
+    def haversine_distance(lat1, lon1, lat2, lon2):
+        """Calculate distance between two points using Haversine formula"""
+        R = 6371000  # Earth radius in meters
+        phi1 = math.radians(lat1)
+        phi2 = math.radians(lat2)
+        delta_phi = math.radians(lat2 - lat1)
+        delta_lambda = math.radians(lon2 - lon1)
+        
+        a = math.sin(delta_phi/2)**2 + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda/2)**2
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+        
+        return R * c
+    
+    # Get Times Square coordinates
+    times_square_lat = 40.7580
+    times_square_lon = -73.9855
+    
+    # Get station information
+    station_info_json = get_station_info()
+    stations = json.loads(station_info_json).get('stations', [])
+    
+    # Get station status
+    station_status_json = get_station_status()
+    statuses = json.loads(station_status_json).get('stations', [])
+    
+    # Create a dictionary mapping station_id to status
+    status_dict = {s['station_id']: s for s in statuses}
+    
+    # Find nearest station with available bikes
+    nearest_station = None
+    min_distance = float('inf')
+    
+    for station in stations:
+        station_id = station.get('station_id')
+        station_lat = station.get('lat')
+        station_lon = station.get('lon')
+        
+        if station_lat is None or station_lon is None:
+            continue
+        
+        # Check if station has available bikes
+        status = status_dict.get(station_id, {})
+        num_bikes = status.get('num_bikes_available', 0)
+        
+        if num_bikes > 0:
+            distance = haversine_distance(times_square_lat, times_square_lon, station_lat, station_lon)
+            if distance < min_distance:
+                min_distance = distance
+                nearest_station = {
+                    'station_id': station_id,
+                    'name': station.get('name'),
+                    'lat': station_lat,
+                    'lon': station_lon,
+                    'distance_meters': distance,
+                    'bikes_available': num_bikes
+                }
+    
+    if nearest_station:
+        result = {
+            'answer': f"The nearest station with available bikes is {nearest_station['name']} ({nearest_station['station_id']}), {nearest_station['distance_meters']:.0f} meters away with {nearest_station['bikes_available']} bikes available.",
+            'additional_info': nearest_station
+        }
+    else:
+        result = {
+            'answer': "No stations with available bikes found near Times Square.",
+            'additional_info': "All nearby stations may be empty or there may be no stations in the area."
+        }
+    ```
+
+example_gbfs_3:
+  feed: GBFS
+  question: What is the total number of bikes available across all stations?
+  answer: |
+    ```python
+    import json
+    
+    # Get station status
+    station_status_json = get_station_status()
+    statuses = json.loads(station_status_json).get('stations', [])
+    
+    # Sum up all available bikes
+    total_bikes = sum(s.get('num_bikes_available', 0) for s in statuses)
+    
+    result = {
+        'answer': total_bikes,
+        'additional_info': f"There are {total_bikes} bikes available across all stations in the system."
+    }
+    ```
+
+example_gbfs_4:
+  feed: GBFS
+  question: Find all stations that are currently empty (no bikes available)
+  answer: |
+    ```python
+    import json
+    import pandas as pd
+    
+    # Get station information
+    station_info_json = get_station_info()
+    stations = json.loads(station_info_json).get('stations', [])
+    
+    # Get station status
+    station_status_json = get_station_status()
+    statuses = json.loads(station_status_json).get('stations', [])
+    
+    # Create a dictionary mapping station_id to status
+    status_dict = {s['station_id']: s for s in statuses}
+    
+    # Find empty stations
+    empty_stations = []
+    for station in stations:
+        station_id = station.get('station_id')
+        status = status_dict.get(station_id, {})
+        num_bikes = status.get('num_bikes_available', 0)
+        
+        if num_bikes == 0:
+            empty_stations.append({
+                'station_id': station_id,
+                'name': station.get('name'),
+                'lat': station.get('lat'),
+                'lon': station.get('lon'),
+                'bikes_available': 0,
+                'docks_available': status.get('num_docks_available', 0)
+            })
+    
+    result = {
+        'answer': f"Found {len(empty_stations)} empty stations (no bikes available).",
+        'additional_info': empty_stations[:10] if len(empty_stations) > 10 else empty_stations  # Limit to first 10 for brevity
+    }
+    ```
+
+example_gbfs_5:
+  feed: GBFS
+  question: What is the system name and operator information?
+  answer: |
+    ```python
+    import json
+    
+    # Get system information
+    system_info_json = get_system_info()
+    system_data = json.loads(system_info_json)
+    
+    result = {
+        'answer': {
+            'system_name': system_data.get('name'),
+            'operator': system_data.get('operator'),
+            'timezone': system_data.get('timezone'),
+            'url': system_data.get('url')
+        },
+        'additional_info': f"System ID: {system_data.get('system_id')}, Language: {system_data.get('language', 'en')}"
+    }
+    ```
+
+example_gbfs_6:
+  feed: GBFS
+  question: Find stations within 500 meters of a specific location (latitude 40.7128, longitude -74.0060)
+  answer: |
+    ```python
+    import json
+    import math
+    
+    def haversine_distance(lat1, lon1, lat2, lon2):
+        """Calculate distance between two points using Haversine formula"""
+        R = 6371000  # Earth radius in meters
+        phi1 = math.radians(lat1)
+        phi2 = math.radians(lat2)
+        delta_phi = math.radians(lat2 - lat1)
+        delta_lambda = math.radians(lon2 - lon1)
+        
+        a = math.sin(delta_phi/2)**2 + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda/2)**2
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+        
+        return R * c
+    
+    # Target location
+    target_lat = 40.7128
+    target_lon = -74.0060
+    radius_meters = 500
+    
+    # Get station information
+    station_info_json = get_station_info()
+    stations = json.loads(station_info_json).get('stations', [])
+    
+    # Get station status
+    station_status_json = get_station_status()
+    statuses = json.loads(station_status_json).get('stations', [])
+    status_dict = {s['station_id']: s for s in statuses}
+    
+    # Find nearby stations
+    nearby_stations = []
+    for station in stations:
+        station_lat = station.get('lat')
+        station_lon = station.get('lon')
+        
+        if station_lat is None or station_lon is None:
+            continue
+        
+        distance = haversine_distance(target_lat, target_lon, station_lat, station_lon)
+        
+        if distance <= radius_meters:
+            station_id = station.get('station_id')
+            status = status_dict.get(station_id, {})
+            nearby_stations.append({
+                'station_id': station_id,
+                'name': station.get('name'),
+                'lat': station_lat,
+                'lon': station_lon,
+                'distance_meters': round(distance, 2),
+                'bikes_available': status.get('num_bikes_available', 0),
+                'docks_available': status.get('num_docks_available', 0)
+            })
+    
+    # Sort by distance
+    nearby_stations.sort(key=lambda x: x['distance_meters'])
+    
+    result = {
+        'answer': f"Found {len(nearby_stations)} stations within {radius_meters} meters of the specified location.",
+        'additional_info': nearby_stations
+    }
+    ```
+
+example_gbfs_7:
+  feed: GBFS
+  question: What is the utilization rate (percentage of docks occupied) for each station?
+  answer: |
+    ```python
+    import json
+    import pandas as pd
+    
+    # Get station information
+    station_info_json = get_station_info()
+    stations = json.loads(station_info_json).get('stations', [])
+    
+    # Get station status
+    station_status_json = get_station_status()
+    statuses = json.loads(station_status_json).get('stations', [])
+    
+    # Create DataFrames
+    stations_df = pd.DataFrame(stations)
+    statuses_df = pd.DataFrame(statuses)
+    
+    # Merge on station_id
+    merged = stations_df.merge(statuses_df, on='station_id', how='inner')
+    
+    # Calculate capacity (bikes + docks)
+    merged['capacity'] = merged['num_bikes_available'] + merged['num_docks_available']
+    
+    # Calculate utilization rate (bikes / capacity * 100)
+    merged['utilization_rate'] = (merged['num_bikes_available'] / merged['capacity'] * 100).round(2)
+    
+    # Handle stations with zero capacity
+    merged.loc[merged['capacity'] == 0, 'utilization_rate'] = 0
+    
+    # Prepare result
+    utilization_data = merged[['station_id', 'name', 'num_bikes_available', 'num_docks_available', 'capacity', 'utilization_rate']].to_dict('records')
+    
+    avg_utilization = merged['utilization_rate'].mean()
+    
+    result = {
+        'answer': f"The average station utilization rate is {avg_utilization:.2f}%.",
+        'additional_info': {
+            'average_utilization': round(avg_utilization, 2),
+            'stations': utilization_data[:20]  # Limit to first 20 for brevity
+        }
+    }
+    ```
+
+example_gbfs_8:
+  feed: GBFS
+  question: How many free-floating bikes are available in the system?
+  answer: |
+    ```python
+    import json
+    
+    # Get vehicle status (handles both free_bike_status v2.3 and vehicle_status v3.0+)
+    vehicle_status_json = get_vehicle_status()
+    vehicle_data = json.loads(vehicle_status_json)
+    
+    # Check which format we have
+    if 'bikes' in vehicle_data:
+        # v2.3 format
+        bikes = vehicle_data['bikes']
+    elif 'vehicles' in vehicle_data:
+        # v3.0+ format
+        bikes = vehicle_data['vehicles']
+    else:
+        bikes = []
+    
+    num_free_bikes = len(bikes)
+    
+    result = {
+        'answer': num_free_bikes,
+        'additional_info': f"There are {num_free_bikes} free-floating bikes available in the system."
+    }
+    ```

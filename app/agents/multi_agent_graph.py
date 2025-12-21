@@ -4,8 +4,13 @@ from langchain_core.messages import HumanMessage
 from app.agents.state import AgentState
 from app.agents.orchestrator_agent import make_supervisor_node, get_orchestrator_llm
 from app.agents.gtfs_agent import GTFSAgent
+from app.agents.gbfs_data_agent import GBFSDataAgent
+from app.agents.gbfs_analyze_agent import GBFSAnalyzeAgent
+from app.agents.gbfs_supervisor import make_gbfs_supervisor_node, get_gbfs_supervisor_llm
 from app.agents.summary_agent import SummaryAgent
 from app.agents.moderation_agent import ModerationAgent
+from app.prompts.templates import generate_gbfs_system_prompt
+from app.utils.constants import DEFAULT_GBFS_URL
 
 
 class MultiAgentGraph:
@@ -18,7 +23,10 @@ class MultiAgentGraph:
         code_executor,
         allow_viz: bool = False,
         summary_model: str = None,
+        supervisor_model: str = None,
+        moderation_model: str = None,
         max_retries: int = 3,
+        gbfs_url: str = None,
     ):
         self.model = model
         self.system_prompt = system_prompt
@@ -26,6 +34,7 @@ class MultiAgentGraph:
         self.allow_viz = allow_viz
         self.summary_model = summary_model
         self.max_retries = max_retries
+        self.gbfs_url = gbfs_url or DEFAULT_GBFS_URL
         
         # Initialize agents
         self.gtfs_agent = GTFSAgent(
@@ -36,17 +45,38 @@ class MultiAgentGraph:
             max_retries=max_retries,
         )
         
+        # Initialize GBFS sub-agents
+        # GBFS Data Agent - fetches data and saves to files
+        self.gbfs_data_agent = GBFSDataAgent(
+            model=model,
+            gbfs_url=self.gbfs_url,
+        )
+        
+        # GBFS Analyze Agent - generates code to analyze saved files
+        gbfs_system_prompt = generate_gbfs_system_prompt(allow_viz=allow_viz, gbfs_url=self.gbfs_url)
+        self.gbfs_analyze_agent = GBFSAnalyzeAgent(
+            model=model,
+            system_prompt=gbfs_system_prompt,
+            code_executor=code_executor,
+            allow_viz=allow_viz,
+            max_retries=max_retries,
+        )
+        
         self.summary_agent = SummaryAgent(model=summary_model)
         
         # Initialize moderation agent
-        self.moderation_agent = ModerationAgent(model=model)
+        self.moderation_agent = ModerationAgent(model=moderation_model)
         
         # Create orchestrator LLM
-        orchestrator_llm = get_orchestrator_llm(model)
+        orchestrator_llm = get_orchestrator_llm(supervisor_model)
         
-        # Create supervisor node
-        members = ["gtfs_agent", "summary_agent"]
+        # Create main supervisor node
+        members = ["gtfs_agent", "gbfs_supervisor", "summary_agent"]
         self.supervisor_node = make_supervisor_node(orchestrator_llm, members)
+        
+        # Create GBFS supervisor node
+        gbfs_supervisor_llm = get_gbfs_supervisor_llm(supervisor_model)
+        self.gbfs_supervisor_node = make_gbfs_supervisor_node(gbfs_supervisor_llm)
         
         # Build graph
         self.graph = self._build_graph()
@@ -60,6 +90,12 @@ class MultiAgentGraph:
         graph.add_node("moderation_agent", self.moderation_node)
         graph.add_node("supervisor", self.supervisor_node)
         graph.add_node("gtfs_agent", self.gtfs_agent.process)
+        
+        # GBFS sub-graph nodes
+        graph.add_node("gbfs_supervisor", self.gbfs_supervisor_node)
+        graph.add_node("gbfs_data_agent", self.gbfs_data_agent.process)
+        graph.add_node("gbfs_analyze_agent", self.gbfs_analyze_agent.process)
+        
         graph.add_node("summary_agent", self.summary_agent.process)
         
         # Add edges
@@ -75,18 +111,32 @@ class MultiAgentGraph:
             }
         )
         
-        # Supervisor routes to agents only (summary_agent is the only path to END)
+        # Main supervisor routes to agents (summary_agent is the only path to END)
         graph.add_conditional_edges(
             "supervisor",
             lambda state: state.get("next_agent", "summary_agent"),
             {
                 "gtfs_agent": "gtfs_agent",
+                "gbfs_supervisor": "gbfs_supervisor",
                 "summary_agent": "summary_agent",
             }
         )
         
-        # Agents return to supervisor
+        # GBFS supervisor routes to GBFS sub-agents
+        graph.add_conditional_edges(
+            "gbfs_supervisor",
+            lambda state: state.get("next_agent", "FINISH"),
+            {
+                "gbfs_data_agent": "gbfs_data_agent",
+                "gbfs_analyze_agent": "gbfs_analyze_agent",
+                "FINISH": "supervisor",  # Return to main supervisor
+            }
+        )
+        
+        # Agents return to their supervisors
         graph.add_edge("gtfs_agent", "supervisor")
+        graph.add_edge("gbfs_data_agent", "gbfs_supervisor")
+        graph.add_edge("gbfs_analyze_agent", "gbfs_supervisor")
         graph.add_edge("summary_agent", END)
         
         return graph
@@ -127,15 +177,17 @@ class MultiAgentGraph:
         if not user_query or user_query.strip() == "":
             return {
                 **state,
+                "user_query": user_query,  # Set it back even if empty
                 "moderation_passed": True,
             }
         
         # Check moderation
         is_allowed = await self.moderation_agent.check(user_query)
         
-        # Update state
+        # Update state - IMPORTANT: Set user_query back so subsequent nodes have it
         return {
             **state,
+            "user_query": user_query,  # Set it back so subsequent nodes have it
             "moderation_passed": is_allowed,
         }
     
@@ -156,6 +208,9 @@ class MultiAgentGraph:
             "user_query": user_input,
             "current_task": None,
             "gtfs_result": None,
+            "gbfs_data_result": None,
+            "gbfs_analyze_result": None,
+            "gbfs_result": None,
             "summary_result": None,
             "next_agent": None,
             "error": None,
@@ -187,6 +242,9 @@ class MultiAgentGraph:
             "user_query": user_input,
             "current_task": None,
             "gtfs_result": None,
+            "gbfs_data_result": None,
+            "gbfs_analyze_result": None,
+            "gbfs_result": None,
             "summary_result": None,
             "next_agent": None,
             "error": None,

@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
-from langgraph.prebuilt import create_react_agent
+from langchain.agents import create_agent
 from app.agents.state import AgentState
 from app.prompts.system_prompts import (
     SUMMARY_LLM_SYSTEM_PROMPT,
@@ -50,7 +50,7 @@ class SummaryAgent:
     
     def _create_agent(self):
         """Create LangGraph ReAct agent with visualization tools"""
-        return create_react_agent(self.llm, tools=self.tools)
+        return create_agent(self.llm, tools=self.tools)
     
     async def process(self, state: AgentState) -> AgentState:
         """

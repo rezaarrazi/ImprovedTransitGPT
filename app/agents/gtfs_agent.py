@@ -4,7 +4,7 @@ from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
-from langgraph.prebuilt import create_react_agent
+from langchain.agents import create_agent
 from app.agents.state import AgentState
 from app.prompts.system_prompts import MAIN_LLM_USER_PROMPT, RETRY_PROMPT
 from app.utils.constants import MAIN_LLM_RETRY_TEMPERATURE
@@ -101,7 +101,7 @@ class GTFSAgent:
     def _create_agent(self, use_retry_temperature: bool = False):
         """Create LangGraph ReAct agent"""
         llm = self._get_llm(use_retry_temperature=use_retry_temperature)
-        return create_react_agent(llm, tools=self.tools)
+        return create_agent(llm, tools=self.tools)
     
     async def process(self, state: AgentState) -> AgentState:
         """

@@ -164,6 +164,8 @@ class CodeExecutor:
         import pandas as pd
         import numpy as np
         import geopandas as gpd
+        import json
+        import math
         from shapely.geometry import Point, LineString, Polygon
         from geopy.distance import geodesic
         import folium
@@ -185,6 +187,8 @@ class CodeExecutor:
             "pd": pd,
             "np": np,
             "gpd": gpd,
+            "json": json,
+            "math": math,
             "Point": Point,
             "LineString": LineString,
             "Polygon": Polygon,

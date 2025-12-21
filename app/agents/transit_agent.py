@@ -1,6 +1,6 @@
 """Main LangChain transit agent using LangGraph"""
 from typing import Optional, Dict, Any, List
-from langgraph.prebuilt import create_react_agent
+from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -79,9 +79,9 @@ class TransitAgent:
     
     def _create_agent(self):
         """Create LangGraph ReAct agent"""
-        # create_react_agent automatically handles tool calling
+        # create_agent automatically handles tool calling
         # System prompt will be passed in messages during invocation
-        agent = create_react_agent(self.llm, tools=self.tools)
+        agent = create_agent(self.llm, tools=self.tools)
         return agent
     
     async def run(

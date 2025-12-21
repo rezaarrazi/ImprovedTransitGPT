@@ -25,11 +25,18 @@ FEW_SHOT_SIMILARITY_THRESHOLD = 0.25
 MAX_MESSAGES = 16
 MAIN_LLM_TEMPERATURE = 0.2
 MAIN_LLM_RETRY_TEMPERATURE = 0.4
-SUMMARY_LLM = "gpt-4o-mini"
-SUMMARY_LLM_TEMPERATURE = 0.7
-MODERATION_LLM = "gpt-4o"
-MODERATION_LLM_TEMPERATURE = 0.5
-MODERATION_LLM_MAX_TOKENS = 2
+
+# Model configurations (configurable via environment variables)
+DEFAULT_MAIN_LLM = os.getenv("DEFAULT_MAIN_LLM", "gpt-4o")
+SUPERVISOR_LLM = os.getenv("SUPERVISOR_LLM", "gpt-4o-mini")
+SUMMARY_LLM = os.getenv("SUMMARY_LLM", "gpt-4o-mini")
+MODERATION_LLM = os.getenv("MODERATION_LLM", "gpt-4o")
+
+# LLM Temperature settings
+SUMMARY_LLM_TEMPERATURE = float(os.getenv("SUMMARY_LLM_TEMPERATURE", "0.7"))
+MODERATION_LLM_TEMPERATURE = float(os.getenv("MODERATION_LLM_TEMPERATURE", "0.5"))
+SUPERVISOR_LLM_TEMPERATURE = float(os.getenv("SUPERVISOR_LLM_TEMPERATURE", "0.1"))
+MODERATION_LLM_MAX_TOKENS = int(os.getenv("MODERATION_LLM_MAX_TOKENS", "2"))
 
 # Output limits
 MAX_CHARS = 2000
@@ -68,4 +75,7 @@ def get_available_llms():
     return llms
 
 AVAILABLE_LLMS = get_available_llms()
+
+# GBFS Configuration
+DEFAULT_GBFS_URL = os.getenv("GBFS_URL", "https://gbfs.citibikenyc.com/gbfs/2.3/gbfs.json")
 

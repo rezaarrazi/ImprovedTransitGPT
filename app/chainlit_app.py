@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 load_dotenv()  # Load environment variables from .env file
 
 import chainlit as cl
-from chainlit.input_widget import Select, Switch
+from chainlit.input_widget import Select, Switch, TextInput
 import os
 import time
 import logging
@@ -24,7 +24,15 @@ from app.core.visualization import VisualizationHandler
 from app.agents.multi_agent_graph import MultiAgentGraph
 from app.agents.moderation_agent import ModerationAgent
 from app.prompts.templates import generate_system_prompt
-from app.utils.constants import FILE_MAPPING, AVAILABLE_LLMS
+from app.utils.constants import (
+    FILE_MAPPING,
+    AVAILABLE_LLMS,
+    DEFAULT_GBFS_URL,
+    DEFAULT_MAIN_LLM,
+    SUPERVISOR_LLM,
+    SUMMARY_LLM,
+    MODERATION_LLM,
+)
 from app.prompts.system_prompts import MODERATION_LLM_BLOCK_RESPONSE
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -46,9 +54,13 @@ def get_user_session() -> Dict[str, Any]:
     if user_id not in user_sessions:
         user_sessions[user_id] = {
             "gtfs_feed": list(FILE_MAPPING.keys())[0] if FILE_MAPPING else None,
-            "model": AVAILABLE_LLMS[0] if AVAILABLE_LLMS else "gpt-4o",
+            "model": AVAILABLE_LLMS[0] if AVAILABLE_LLMS else DEFAULT_MAIN_LLM,
+            "supervisor_model": SUPERVISOR_LLM,
+            "summary_model": SUMMARY_LLM,
+            "moderation_model": MODERATION_LLM,
             "allow_viz": False,
             "retry_code": True,
+            "gbfs_url": DEFAULT_GBFS_URL,
             "loader": None,
             "code_executor": None,
             "memory": CheckpointMemory(),
@@ -94,7 +106,11 @@ async def initialize_components(session: Dict[str, Any]):
             system_prompt=system_prompt,
             code_executor=code_executor,
             allow_viz=session["allow_viz"],
+            summary_model=session.get("summary_model"),
+            supervisor_model=session.get("supervisor_model"),
+            moderation_model=session.get("moderation_model"),
             max_retries=max_retries,
+            gbfs_url=session.get("gbfs_url", DEFAULT_GBFS_URL),
         )
         session["multi_agent_graph"] = multi_agent_graph
         
@@ -109,7 +125,7 @@ async def on_chat_start():
     """Initialize chat settings form"""
     # Get default values
     default_gtfs = list(FILE_MAPPING.keys())[0] if FILE_MAPPING else None
-    default_model = AVAILABLE_LLMS[0] if AVAILABLE_LLMS else "gpt-4o"
+    default_model = AVAILABLE_LLMS[0] if AVAILABLE_LLMS else DEFAULT_MAIN_LLM
     
     # Find initial indices for selects
     gtfs_values = list(FILE_MAPPING.keys()) if FILE_MAPPING else []
@@ -121,6 +137,19 @@ async def on_chat_start():
     if default_model and default_model in AVAILABLE_LLMS:
         model_initial_index = AVAILABLE_LLMS.index(default_model)
     
+    # Find initial indices for other models
+    supervisor_initial_index = 0
+    if SUPERVISOR_LLM in AVAILABLE_LLMS:
+        supervisor_initial_index = AVAILABLE_LLMS.index(SUPERVISOR_LLM)
+    
+    summary_initial_index = 0
+    if SUMMARY_LLM in AVAILABLE_LLMS:
+        summary_initial_index = AVAILABLE_LLMS.index(SUMMARY_LLM)
+    
+    moderation_initial_index = 0
+    if MODERATION_LLM in AVAILABLE_LLMS:
+        moderation_initial_index = AVAILABLE_LLMS.index(MODERATION_LLM)
+    
     # Create chat settings
     settings = await cl.ChatSettings(
         [
@@ -131,12 +160,39 @@ async def on_chat_start():
                 initial_index=gtfs_initial_index,
                 tooltip="Select a GTFS feed to analyze",
             ),
+            TextInput(
+                id="gbfs_url",
+                label="GBFS URL",
+                initial=DEFAULT_GBFS_URL,
+                tooltip="GBFS discovery file URL (e.g., https://gbfs.citibikenyc.com/gbfs/2.3/gbfs.json)",
+            ),
             Select(
                 id="model",
-                label="LLM Model",
-                values=AVAILABLE_LLMS if AVAILABLE_LLMS else ["gpt-4o"],
+                label="Main LLM Model (GTFS/GBFS Agents)",
+                values=AVAILABLE_LLMS if AVAILABLE_LLMS else [DEFAULT_MAIN_LLM],
                 initial_index=model_initial_index,
-                tooltip="Select the language model to use",
+                tooltip="Select the language model for main agents (GTFS/GBFS)",
+            ),
+            Select(
+                id="supervisor_model",
+                label="Supervisor Model",
+                values=AVAILABLE_LLMS if AVAILABLE_LLMS else [SUPERVISOR_LLM],
+                initial_index=supervisor_initial_index,
+                tooltip="Model for supervisor/orchestrator routing decisions",
+            ),
+            Select(
+                id="summary_model",
+                label="Summary Model",
+                values=AVAILABLE_LLMS if AVAILABLE_LLMS else [SUMMARY_LLM],
+                initial_index=summary_initial_index,
+                tooltip="Model for summary agent (formats results)",
+            ),
+            Select(
+                id="moderation_model",
+                label="Moderation Model",
+                values=AVAILABLE_LLMS if AVAILABLE_LLMS else [MODERATION_LLM],
+                initial_index=moderation_initial_index,
+                tooltip="Model for moderation agent (query filtering)",
             ),
             Switch(
                 id="allow_viz",
@@ -159,8 +215,12 @@ async def on_chat_start():
         session["gtfs_feed"] = default_gtfs
     if default_model:
         session["model"] = default_model
+    session["supervisor_model"] = SUPERVISOR_LLM
+    session["summary_model"] = SUMMARY_LLM
+    session["moderation_model"] = MODERATION_LLM
     session["allow_viz"] = False
     session["retry_code"] = True
+    session["gbfs_url"] = DEFAULT_GBFS_URL
 
 
 @cl.on_message
@@ -194,7 +254,7 @@ async def on_message(message: cl.Message):
     moderation_step.input = f"Checking query: {user_input}"
     await moderation_step.update()
     
-    moderation_agent = ModerationAgent()
+    moderation_agent = ModerationAgent(model=session.get("moderation_model"))
     is_allowed = await moderation_agent.check(user_input)
     
     if not is_allowed:
@@ -494,20 +554,22 @@ async def on_message(message: cl.Message):
         # Get final state to extract results (run graph to completion)
         final_state = await multi_agent_graph.run(user_input, messages=chat_history)
         gtfs_result = final_state.get("gtfs_result")
+        gbfs_result = final_state.get("gbfs_result")
         summary_result = final_state.get("summary_result")
         
-        # Extract execution result from GTFS result if available
-        if gtfs_result and isinstance(gtfs_result, dict):
+        # Extract execution result from GTFS or GBFS result if available
+        result = gtfs_result or gbfs_result
+        if result and isinstance(result, dict):
             # Check if there was an error
-            if gtfs_result.get("error"):
+            if result.get("error"):
                 execution_result = {
                     "code_output": None,
                     "eval_success": False,
-                    "error_message": gtfs_result.get("error"),
+                    "error_message": result.get("error"),
                 }
             else:
                 execution_result = {
-                    "code_output": gtfs_result,
+                    "code_output": result,
                     "eval_success": True,
                     "error_message": None,
                 }
@@ -517,8 +579,9 @@ async def on_message(message: cl.Message):
             final_agent_response = summary_result
         
         # Step 3: Visualization (if applicable)
-        if gtfs_result and isinstance(gtfs_result, dict) and not gtfs_result.get("error"):
-            viz_data = gtfs_result
+        # Handle both GTFS and GBFS results
+        if result and isinstance(result, dict) and not result.get("error"):
+            viz_data = result
             if viz_data:
                 viz_handler = VisualizationHandler()
                 display_data = viz_handler.prepare_for_display(viz_data)
@@ -596,12 +659,28 @@ async def on_settings_update(settings: Dict[str, Any]):
         # Model change requires full reinit for multi-agent graph
         needs_reinit = True
     
+    if "supervisor_model" in settings:
+        session["supervisor_model"] = settings["supervisor_model"]
+        needs_reinit = True
+    
+    if "summary_model" in settings:
+        session["summary_model"] = settings["summary_model"]
+        needs_reinit = True
+    
+    if "moderation_model" in settings:
+        session["moderation_model"] = settings["moderation_model"]
+        needs_reinit = True
+    
     if "allow_viz" in settings:
         session["allow_viz"] = settings["allow_viz"]
         needs_reinit = True
     
     if "retry_code" in settings:
         session["retry_code"] = settings["retry_code"]
+    
+    if "gbfs_url" in settings:
+        session["gbfs_url"] = settings["gbfs_url"]
+        needs_reinit = True
     
     # Reinitialize components if needed
     if needs_reinit:
