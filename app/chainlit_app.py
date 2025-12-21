@@ -280,7 +280,7 @@ async def on_message(message: cl.Message):
                         
                         # API only streams on_chat_model_stream events from summary_agent
                         # Extract and stream token content
-                        if event.get("event") == "on_chat_model_stream":
+                        if event.get("event") == "on_chat_model_stream" and event.get("metadata", {}).get("langgraph_node") == "summary_agent":
                             data = event.get("data", {})
                             chunk = data.get("chunk", {})
                             

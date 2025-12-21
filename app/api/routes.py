@@ -463,12 +463,74 @@ async def chat_stream(request: ChatRequest):
                         "run_id": event.get("run_id"),
                         "metadata": {
                             "langgraph_node": "summary_agent"
-                        }
+                        },
+                        "parent_ids": event.get("parent_ids", [])
                     }
                     return simplified_event
-        
-        # Filter out all other events
-        return None
+        elif event_type == "on_chain_start":
+            langgraph_node = metadata.get("langgraph_node", "")
+            
+            # Handle data - it might be a dict or list
+            data = event.get("data", {})
+            messages = []
+            
+            if isinstance(data, dict):
+                input_data = data.get("input", {})
+                if isinstance(input_data, dict):
+                    # Check if input has "messages" key
+                    if "messages" in input_data:
+                        messages = input_data.get("messages", [])
+                    else:
+                        # Input is directly a dict (might be a single message or state)
+                        # Try to treat it as a single message if it has message-like fields
+                        if "content" in input_data or "type" in input_data:
+                            messages = [input_data]
+                elif isinstance(input_data, list):
+                    # Input is directly a list of messages
+                    messages = input_data
+
+            simplified_messages = []
+            for message in messages:
+                if isinstance(message, dict):
+                    simplified_messages.append({
+                        "id": message.get("id", ""),
+                        "type": message.get("type", ""),
+                        "content": message.get("content", "")
+                    })
+
+            simplified_event = {
+                "event": event_type,
+                "data": {
+                    "input": {
+                        "messages": simplified_messages
+                    }
+                },
+                "run_id": event.get("run_id"),
+                "metadata": {
+                    "langgraph_node": langgraph_node
+                },
+                "parent_ids": event.get("parent_ids", [])
+            }
+            return simplified_event
+        elif event_type == "on_chain_end":
+            langgraph_node = metadata.get("langgraph_node", "")
+            simplified_event = {
+                "event": event_type,
+                "data": {
+                    "output": event.get("data", {}).get("output", {})
+                },
+                "run_id": event.get("run_id"),
+                "metadata": {
+                    "langgraph_node": langgraph_node
+                },
+                "parent_ids": event.get("parent_ids", [])
+            }
+            return simplified_event
+        else:
+            if event_type not in ["on_chat_model_start", "on_chat_model_end", "on_parser_start", "on_parser_end", "on_chain_stream"]:
+                return event
+            else:
+                return None
     
     async def event_generator():
         try:
