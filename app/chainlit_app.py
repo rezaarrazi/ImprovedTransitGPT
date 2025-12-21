@@ -225,10 +225,7 @@ async def on_message(message: cl.Message):
         summary_msg = cl.Message(content="")
         await summary_msg.send()
         
-        # Track results for visualization
-        gtfs_result = None
-        gbfs_result = None
-        summary_result = ""
+        # Track summary for streaming
         full_summary = ""
         
         # Get session ID for API request
@@ -256,7 +253,7 @@ async def on_message(message: cl.Message):
                     error_text = await response.aread()
                     raise Exception(f"API request failed with status {response.status_code}: {error_text.decode()}")
                 
-                # Parse NDJSON stream
+                # Parse NDJSON stream - API only sends on_chat_model_stream events from summary_agent
                 buffer = ""
                 async for chunk in response.aiter_bytes():
                     buffer += chunk.decode("utf-8", errors="ignore")
@@ -273,126 +270,35 @@ async def on_message(message: cl.Message):
                             logger.warning(f"Failed to parse event JSON: {e}, line: {line[:100]}")
                             continue
                         
-                        # Process event (same logic as before)
-                        event_type = event.get("event", "")
-                        event_name = event.get("name", "")
-                        metadata = event.get("metadata", {})
-                        langgraph_node = metadata.get("langgraph_node", "")
+                        # Handle error events
+                        if event.get("event") == "error":
+                            error_msg = event.get("error", "Unknown error")
+                            summary_msg.content = f"Error: {error_msg}"
+                            await summary_msg.update()
+                            logger.error(f"API error: {error_msg}")
+                            return
                         
-                        # Capture summary_result from summary_agent's on_chain_stream event
-                        # This event contains the full state with summary_result
-                        if event_type == "on_chain_stream" and langgraph_node == "summary_agent":
-                            chunk = event.get("data", {}).get("chunk", {})
-                            if isinstance(chunk, dict):
-                                summary_from_chunk = chunk.get("summary_result")
-                                if summary_from_chunk and summary_from_chunk != full_summary:
-                                    # Stream the summary (either new content or full replacement)
-                                    if not full_summary:
-                                        # First time - stream the entire summary
-                                        full_summary = summary_from_chunk
-                                        summary_msg.content = full_summary
-                                        await summary_msg.update()
-                                        logger.debug(f"Set summary from stream chunk: {len(full_summary)} chars")
-                                    elif len(summary_from_chunk) > len(full_summary):
-                                        # New content added - stream the difference
-                                        new_content = summary_from_chunk[len(full_summary):]
-                                        full_summary = summary_from_chunk
-                                        await summary_msg.stream_token(new_content)
-                                        logger.debug(f"Streamed additional {len(new_content)} chars")
-                        
-                        # Also try to capture from on_chat_model_stream events (if agent streams internally)
-                        elif event_type == "on_chat_model_stream" and langgraph_node == "summary_agent":
+                        # API only streams on_chat_model_stream events from summary_agent
+                        # Extract and stream token content
+                        if event.get("event") == "on_chat_model_stream":
                             data = event.get("data", {})
-                            chunk = data.get("chunk")
+                            chunk = data.get("chunk", {})
                             
-                            # Extract content from chunk
-                            content = None
-                            if chunk and hasattr(chunk, 'content'):
+                            # Extract content from chunk (handle different formats)
+                            content = ""
+                            if isinstance(chunk, dict):
+                                content = chunk.get("content", "")
+                            elif hasattr(chunk, "content"):
                                 content = chunk.content
-                            elif isinstance(chunk, dict):
-                                content = chunk.get("content") or chunk.get("text")
                             elif isinstance(chunk, str):
                                 content = chunk
                             
-                            # Stream content directly to summary message
+                            # Stream token content
                             if content:
-                                summary_result += content
                                 full_summary += content
                                 await summary_msg.stream_token(content)
-                                logger.debug(f"Streamed {len(content)} chars from summary agent LLM")
-                        
-                        # Capture final state when summary_agent completes
-                        elif event_type == "on_chain_end" and langgraph_node == "summary_agent":
-                            output_data = event.get("data", {}).get("output", {})
-                            if isinstance(output_data, dict):
-                                # Get summary_result from final state
-                                summary_from_state = output_data.get("summary_result")
-                                if summary_from_state:
-                                    if not full_summary:
-                                        # If we didn't stream, use the final result
-                                        full_summary = summary_from_state
-                                        summary_msg.content = full_summary
-                                        await summary_msg.update()
-                                        logger.debug(f"Set summary from final state: {len(full_summary)} chars")
-                                    elif summary_from_state != full_summary:
-                                        # Update if different
-                                        full_summary = summary_from_state
-                                        summary_msg.content = full_summary
-                                        await summary_msg.update()
-                        
-                        # Capture final state for visualization
-                        elif event_type == "on_chain_end" and (event_name == "__end__" or not langgraph_node):
-                            output_data = event.get("data", {}).get("output", {})
-                            if isinstance(output_data, dict):
-                                gtfs_result = output_data.get("gtfs_result")
-                                gbfs_result = output_data.get("gbfs_result")
-                                # Also capture summary_result if not already captured
-                                if not full_summary:
-                                    summary_from_state = output_data.get("summary_result")
-                                    if summary_from_state:
-                                        full_summary = summary_from_state
-                                        summary_msg.content = full_summary
-                                        await summary_msg.update()
-                                        logger.debug(f"Set summary from end state: {len(full_summary)} chars")
         
-        logger.debug(f"Finished streaming. Results: gtfs_result={bool(gtfs_result)}, gbfs_result={bool(gbfs_result)}, summary_length={len(summary_result)}")
-        
-        # Step 3: Visualization (if applicable)
-        # Handle both GTFS and GBFS results
-        result = gtfs_result or gbfs_result
-        if result and isinstance(result, dict) and not result.get("error"):
-            viz_data = result
-            if viz_data:
-                viz_handler = VisualizationHandler()
-                display_data = viz_handler.prepare_for_display(viz_data)
-                
-                # Display visualizations
-                for element in display_data.get("elements", []):
-                    if element["type"] == "folium_map":
-                        await cl.Message(
-                            content="",
-                            elements=[cl.HTML(name="map.html", content=element["html"])],
-                        ).send()
-                    elif element["type"] == "plotly":
-                        await cl.Message(
-                            content="",
-                            elements=[cl.Plotly(name="chart", figure=element["figure"])],
-                        ).send()
-                    elif element["type"] == "matplotlib":
-                        await cl.Message(
-                            content="",
-                            elements=[
-                                cl.Image(
-                                    name="chart.png",
-                                    path=f"data:image/png;base64,{element['image']}"
-                                )
-                            ],
-                        ).send()
-                    elif element["type"] == "dataframe":
-                        await cl.Message(
-                            content="",
-                            elements=[cl.Dataframe(name="data", data=element["data"])],
-                        ).send()
+        logger.debug(f"Finished streaming. Summary length: {len(full_summary)}")
         
         # Check if we got a summary, show error if not
         if not full_summary:

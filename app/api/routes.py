@@ -292,7 +292,7 @@ async def chat_stream(request: ChatRequest):
         # Fallback: string representation
         return str(obj)
     
-    def filter_event_for_frontend(event):
+    def _filter_event_for_frontend(event):
         """
         Filter events to only include what's needed for the frontend.
         This reduces payload size and focuses on relevant events.
@@ -307,7 +307,38 @@ async def chat_stream(request: ChatRequest):
         
         # Always include summary_agent events (needed for streaming)
         if langgraph_node == "summary_agent":
-            # Keep full event but simplify metadata
+            # For token-level streaming, extract content from on_chat_model_stream events
+            if event_type == "on_chat_model_stream":
+                data = event.get("data", {})
+                chunk = data.get("chunk")
+                
+                # Extract token content from chunk
+                token_content = None
+                if chunk:
+                    if hasattr(chunk, "content"):
+                        token_content = chunk.content
+                    elif isinstance(chunk, dict):
+                        token_content = chunk.get("content") or chunk.get("text", "")
+                    elif isinstance(chunk, str):
+                        token_content = chunk
+                
+                # Return simplified event with just the token content for streaming
+                filtered_event = {
+                    "event": event_type,
+                    "name": event_name,
+                    "data": {
+                        "content": token_content or "",
+                    },
+                    "metadata": {
+                        "langgraph_node": langgraph_node,
+                        "langgraph_step": metadata.get("langgraph_step"),
+                    },
+                }
+                if "run_id" in event:
+                    filtered_event["run_id"] = event["run_id"]
+                return filtered_event
+            
+            # For other summary_agent events, keep full event but simplify metadata
             filtered_event = {
                 "event": event_type,
                 "name": event_name,
@@ -372,6 +403,72 @@ async def chat_stream(request: ChatRequest):
             },
         }
         return filtered_event
+    
+    def filter_event_for_frontend(event):
+        """
+        Filter events to only include on_chat_model_stream events from summary_agent.
+        This enables per-token streaming of the summary response.
+        """        
+        if not isinstance(event, dict):
+            return None
+        
+        event_type = event.get("event", "")
+        metadata = event.get("metadata", {})
+        
+        # Only allow on_chat_model_stream events from summary_agent
+        if event_type == "on_chat_model_stream":
+            # Check if this is from summary_agent by looking at checkpoint_ns or langgraph_checkpoint_ns
+            checkpoint_ns = metadata.get("checkpoint_ns", "")
+            langgraph_checkpoint_ns = metadata.get("langgraph_checkpoint_ns", "")
+            
+            is_summary_agent = (
+                "summary_agent" in checkpoint_ns or 
+                "summary_agent" in langgraph_checkpoint_ns
+            )
+            
+            if is_summary_agent:
+                # Extract token content from chunk to check if it's empty
+                data = event.get("data", {})
+                chunk = data.get("chunk", {})
+                
+                # Handle different chunk formats
+                content = None
+                if isinstance(chunk, dict):
+                    content = chunk.get("content", "")
+                elif hasattr(chunk, "content"):
+                    content = chunk.content
+                elif isinstance(chunk, str):
+                    content = chunk
+                
+                # Filter out events with empty content
+                if content != "":
+                    # Simplify chunk to only include id, type, and content
+                    simplified_chunk = {}
+                    if isinstance(chunk, dict):
+                        if "id" in chunk:
+                            simplified_chunk["id"] = chunk["id"]
+                        if "type" in chunk:
+                            simplified_chunk["type"] = chunk["type"]
+                        simplified_chunk["content"] = content
+                    else:
+                        # If chunk is not a dict, just include content
+                        simplified_chunk["content"] = content
+                    
+                    # Return event with simplified structure
+                    simplified_event = {
+                        "event": event_type,
+                        "data": {
+                            "chunk": simplified_chunk
+                        },
+                        "run_id": event.get("run_id"),
+                        "metadata": {
+                            "langgraph_node": "summary_agent"
+                        }
+                    }
+                    return simplified_event
+        
+        # Filter out all other events
+        return None
     
     async def event_generator():
         try:
@@ -467,7 +564,7 @@ async def chat_stream(request: ChatRequest):
                 # Serialize event for JSON output
                 serializable_event = recursive_serialize(event)
                 
-                # Filter event for frontend (reduce payload size)
+                # Filter event for frontend (only on_chat_model_stream from summary_agent)
                 filtered_event = filter_event_for_frontend(serializable_event)
                 
                 # Skip filtered out events (None)
@@ -477,9 +574,12 @@ async def chat_stream(request: ChatRequest):
                 # Add event number for easier debugging
                 filtered_event["_event_number"] = event_count
                 
-                # Yield as JSON line
-                yield f"{json.dumps(filtered_event, default=str)}\n"
-                await asyncio.sleep(0)  # Yield control
+                # Yield as JSON line - flush immediately for per-token streaming
+                json_line = f"{json.dumps(filtered_event, default=str)}\n"
+                yield json_line
+                
+                # Small delay to ensure proper streaming
+                await asyncio.sleep(0.001)
                 
         except Exception as e:
             import traceback
@@ -493,5 +593,10 @@ async def chat_stream(request: ChatRequest):
     
     return StreamingResponse(
         event_generator(),
-        media_type="application/x-ndjson"  # Newline-delimited JSON
+        media_type="application/x-ndjson",  # Newline-delimited JSON
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # Disable nginx buffering if behind nginx
+        }
     )
