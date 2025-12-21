@@ -492,11 +492,14 @@ async def chat_stream(request: ChatRequest):
             simplified_messages = []
             for message in messages:
                 if isinstance(message, dict):
-                    simplified_messages.append({
-                        "id": message.get("id", ""),
-                        "type": message.get("type", ""),
-                        "content": message.get("content", "")
-                    })
+                    content = message.get("content", "")
+                    # Filter out messages with empty string content
+                    if content != "":
+                        simplified_messages.append({
+                            "id": message.get("id", ""),
+                            "type": message.get("type", ""),
+                            "content": content
+                        })
 
             simplified_event = {
                 "event": event_type,
@@ -532,11 +535,14 @@ async def chat_stream(request: ChatRequest):
                     simplified_messages = []
                     for message in messages:
                         if isinstance(message, dict):
-                            simplified_messages.append({
-                                "id": message.get("id", ""),
-                                "type": message.get("type", ""),
-                                "content": message.get("content", "")
-                            })
+                            content = message.get("content", "")
+                            # Filter out messages with empty string content
+                            if content != "":
+                                simplified_messages.append({
+                                    "id": message.get("id", ""),
+                                    "type": message.get("type", ""),
+                                    "content": content
+                                })
                     simplified_output = {
                         "messages": simplified_messages
                     }
@@ -552,11 +558,14 @@ async def chat_stream(request: ChatRequest):
                 simplified_messages = []
                 for message in output_data:
                     if isinstance(message, dict):
-                        simplified_messages.append({
-                            "id": message.get("id", ""),
-                            "type": message.get("type", ""),
-                            "content": message.get("content", "")
-                        })
+                        content = message.get("content", "")
+                        # Filter out messages with empty string content
+                        if content != "":
+                            simplified_messages.append({
+                                "id": message.get("id", ""),
+                                "type": message.get("type", ""),
+                                "content": content
+                            })
                 simplified_output = {
                     "messages": simplified_messages
                 }

@@ -209,8 +209,17 @@ async def on_message(message: cl.Message):
     session = get_user_session()
     user_input = message.content
     
-    # Track moderation steps by run_id
-    moderation_steps: Dict[str, cl.Step] = {}
+    # Track steps for all agents by run_id
+    agent_steps: Dict[str, cl.Step] = {}
+    
+    # Track which run_id belongs to which agent (for matching tool events)
+    agent_run_ids: Dict[str, str] = {}  # Key: run_id, Value: langgraph_node
+    
+    # Track Python code executed by gbfs_analyze_agent tools
+    gbfs_analyze_code: Dict[str, str] = {}  # Key: agent run_id, Value: code
+    
+    # Track tool results for gbfs_analyze_agent
+    gbfs_analyze_results: Dict[str, str] = {}  # Key: agent run_id, Value: result content
     
     # Stream multi-agent graph events via API (validation and initialization handled by API)
     try:
@@ -226,7 +235,7 @@ async def on_message(message: cl.Message):
         
         # Initialize summary message for streaming (but don't send it yet)
         summary_msg = cl.Message(content="")
-        # Don't send yet - wait for moderation step to be created first
+        # Don't send yet - wait for first step to be created
         
         # Track summary for streaming
         full_summary = ""
@@ -292,52 +301,218 @@ async def on_message(message: cl.Message):
                         metadata = event.get("metadata", {})
                         langgraph_node = metadata.get("langgraph_node", "")
                         run_id = event.get("run_id")
+                        checkpoint_ns = metadata.get("checkpoint_ns", "")
                         
-                        # Handle moderation agent events
-                        if langgraph_node == "moderation_agent":
-                            if event_type == "on_chain_start":
-                                # Create Chainlit step (Step is a context manager)
-                                # We manually manage the context since start/end are in separate events
-                                step = cl.Step(
-                                    name="Moderation Agent",
-                                    type="tool",
-                                )
-                                # Enter the context manager - step is sent to client
-                                await step.__aenter__()
-                                if run_id:
-                                    moderation_steps[run_id] = step
+                        # Handle on_tool_start events to capture Python code for gbfs_analyze_agent
+                        if event_type == "on_tool_start":
+                            tool_name = event.get("name", "")
+                            if tool_name == "execute_python_code" and "gbfs_analyze_agent" in checkpoint_ns:
+                                # Extract code from tool input
+                                data = event.get("data", {})
+                                tool_input = data.get("input", {})
+                                code = tool_input.get("code", "")
                                 
-                            elif event_type == "on_chain_end":
-                                # Update step with output
-                                if run_id and run_id in moderation_steps:
-                                    step = moderation_steps[run_id]
-                                    data = event.get("data", {})
-                                    output = data.get("output", {})
-                                    
-                                    # Only show decision and reason
-                                    if isinstance(output, dict) and "decision" in output and "reason" in output:
-                                        decision = output.get("decision", "")
-                                        reason = output.get("reason", "")
-                                        step.output = f"**Decision:** {decision}\n\n**Reason:** {reason}"
+                                # Match parent_ids to find the gbfs_analyze_agent run_id
+                                # The last id is the direct parent, so iterate in reverse
+                                parent_ids = event.get("parent_ids", [])
+                                agent_run_id = None
+                                
+                                # Look through parent_ids in reverse (last is direct parent)
+                                for parent_id in reversed(parent_ids):
+                                    if parent_id in agent_run_ids and agent_run_ids[parent_id] == "gbfs_analyze_agent":
+                                        agent_run_id = parent_id
+                                        break
+                                
+                                # If we found the gbfs_analyze_agent run_id, store the code
+                                if agent_run_id:
+                                    gbfs_analyze_code[agent_run_id] = code
+                                else:
+                                    # Fallback: store by checkpoint_ns agent ID and match later
+                                    gbfs_analyze_code["_latest_gbfs_analyze"] = code
+                        
+                        # Handle on_tool_end events to capture tool results for gbfs_analyze_agent
+                        if event_type == "on_tool_end":
+                            tool_name = event.get("name", "")
+                            if tool_name == "execute_python_code" and "gbfs_analyze_agent" in checkpoint_ns:
+                                # Extract tool output
+                                data = event.get("data", {})
+                                tool_output = data.get("output", {})
+                                
+                                # Get content from tool output (could be dict or string)
+                                result_content = ""
+                                if isinstance(tool_output, dict):
+                                    result_content = tool_output.get("content", "")
+                                elif isinstance(tool_output, str):
+                                    result_content = tool_output
+                                
+                                # Try to extract additional_info from the result if it's a string representation of dict
+                                if result_content and result_content.startswith("{") and result_content.endswith("}"):
+                                    try:
+                                        import ast
+                                        result_dict = ast.literal_eval(result_content)
+                                        if isinstance(result_dict, dict):
+                                            # Prefer additional_info, fallback to answer
+                                            result_content = result_dict.get("additional_info", "") or str(result_dict.get("answer", ""))
+                                    except:
+                                        pass
+                                
+                                # Match parent_ids to find the gbfs_analyze_agent run_id
+                                parent_ids = event.get("parent_ids", [])
+                                agent_run_id = None
+                                
+                                # Look through parent_ids in reverse (last is direct parent)
+                                for parent_id in reversed(parent_ids):
+                                    if parent_id in agent_run_ids and agent_run_ids[parent_id] == "gbfs_analyze_agent":
+                                        agent_run_id = parent_id
+                                        break
+                                
+                                # Store the result
+                                if agent_run_id and result_content:
+                                    gbfs_analyze_results[agent_run_id] = result_content
+                                elif result_content:
+                                    # Fallback: store as latest
+                                    gbfs_analyze_results["_latest_gbfs_analyze"] = result_content
+                        
+                        # Handle on_chain_start events for all agents
+                        if event_type == "on_chain_start" and langgraph_node:
+                            # Skip empty langgraph_node (root graph)
+                            if langgraph_node == "":
+                                continue
+                            
+                            # Create step based on agent type
+                            step_name = langgraph_node.replace("_", " ").title()
+                            
+                            step = cl.Step(
+                                name=step_name,
+                                type="tool" if "agent" in langgraph_node else "llm",
+                                show_input=False,
+                            )
+                            
+                            # Enter the context manager - step is sent to client
+                            await step.__aenter__()
+                            if run_id:
+                                agent_steps[run_id] = step
+                                # Track which agent this run_id belongs to
+                                agent_run_ids[run_id] = langgraph_node
+                        
+                        # Handle on_chain_end events for all agents
+                        elif event_type == "on_chain_end" and langgraph_node and run_id and run_id in agent_steps:
+                            step = agent_steps[run_id]
+                            data = event.get("data", {})
+                            output = data.get("output", {})
+                            
+                            # Format output based on agent type
+                            if langgraph_node == "moderation_agent":
+                                # Only show decision and reason
+                                if isinstance(output, dict) and "decision" in output and "reason" in output:
+                                    decision = output.get("decision", "")
+                                    reason = output.get("reason", "")
+                                    step.output = f"**Decision:** {decision}\n\n**Reason:** {reason}"
+                                else:
+                                    step.output = ""
+                            
+                            elif langgraph_node == "supervisor":
+                                # Show routing decision
+                                if isinstance(output, dict) and "next" in output:
+                                    next_agent = output.get("next", "")
+                                    task = output.get("task", "")
+                                    step.output = f"**Next Agent:** {next_agent}\n\n**Task:** {task}"
+                                elif isinstance(output, str):
+                                    step.output = f"**Next:** {output}"
+                                else:
+                                    step.output = ""
+                            
+                            elif langgraph_node == "gbfs_supervisor":
+                                # Show GBFS routing decision
+                                if isinstance(output, dict) and "next" in output:
+                                    next_agent = output.get("next", "")
+                                    task = output.get("task", "")
+                                    step.output = f"**Next Agent:** {next_agent}\n\n**Task:** {task}"
+                                elif isinstance(output, str):
+                                    step.output = f"**Next:** {output}"
+                                else:
+                                    step.output = ""
+                            
+                            elif langgraph_node == "gbfs_data_agent":
+                                # Show data fetching result
+                                if isinstance(output, dict) and "messages" in output:
+                                    messages = output.get("messages", [])
+                                    # Extract AI message content
+                                    for msg in messages:
+                                        if isinstance(msg, dict) and msg.get("type") == "ai":
+                                            content = msg.get("content", "")
+                                            if content:
+                                                step.output = content
+                                                break
+                                else:
+                                    step.output = ""
+                            
+                            elif langgraph_node == "gbfs_analyze_agent":
+                                # Show only Python code and final result (no JSON)
+                                output_parts = []
+                                
+                                # Try to find Python code - check direct run_id match first
+                                code = None
+                                if run_id in gbfs_analyze_code:
+                                    code = gbfs_analyze_code.pop(run_id)
+                                elif "_latest_gbfs_analyze" in gbfs_analyze_code:
+                                    # Fallback: use the latest stored code
+                                    code = gbfs_analyze_code.pop("_latest_gbfs_analyze")
+                                
+                                # Add Python code if we found it
+                                if code:
+                                    output_parts.append(f"**Python Code:**\n```python\n{code}\n```")
+                                
+                                # Extract final AI message content (preferred) or tool result
+                                result_content = None
+                                
+                                # First, try to get result from tool output
+                                if run_id in gbfs_analyze_results:
+                                    result_content = gbfs_analyze_results.pop(run_id)
+                                elif "_latest_gbfs_analyze" in gbfs_analyze_results:
+                                    result_content = gbfs_analyze_results.pop("_latest_gbfs_analyze")
+                                
+                                # If no tool result, extract from AI message
+                                if not result_content and isinstance(output, dict) and "messages" in output:
+                                    messages = output.get("messages", [])
+                                    # Find the last AI message (most recent result)
+                                    for msg in reversed(messages):
+                                        if isinstance(msg, dict) and msg.get("type") == "ai":
+                                            content = msg.get("content", "")
+                                            if content and content.strip():
+                                                result_content = content
+                                                break
+                                
+                                # Add result if we found it
+                                if result_content:
+                                    if output_parts:
+                                        output_parts.append(f"**Result:**\n{result_content}")
                                     else:
-                                        # If output doesn't have decision/reason, skip showing it
-                                        step.output = ""
-                                    
-                                    # Update the step to send output to client
-                                    await step.update()
-                                    # Exit the context manager - step is finalized
-                                    await step.__aexit__(None, None, None)
-                                    del moderation_steps[run_id]
-                                    
-                                    # Now that moderation is complete, send the summary message
-                                    # This ensures the step appears above the result
-                                    if not summary_sent:
-                                        await summary_msg.send()
-                                        summary_sent = True
+                                        output_parts.append(result_content)
+                                
+                                step.output = "\n\n".join(output_parts) if output_parts else ""
+                            
+                            else:
+                                # Default: show output as JSON if it's a dict, otherwise as string
+                                if isinstance(output, dict):
+                                    step.output = json.dumps(output, indent=2)
+                                elif isinstance(output, str):
+                                    step.output = output
+                                else:
+                                    step.output = str(output)
+                            
+                            # Update the step to send output to client
+                            await step.update()
+                            # Exit the context manager - step is finalized
+                            await step.__aexit__(None, None, None)
+                            del agent_steps[run_id]
+                            # Clean up agent_run_ids tracking
+                            if run_id in agent_run_ids:
+                                del agent_run_ids[run_id]
                         
                         # Handle summary agent streaming
                         if event_type == "on_chat_model_stream" and langgraph_node == "summary_agent":
-                            # Send summary message if not already sent (fallback in case moderation step wasn't created)
+                            # Send summary message when we start streaming (this ensures steps appear above the result)
                             if not summary_sent:
                                 await summary_msg.send()
                                 summary_sent = True
@@ -359,19 +534,19 @@ async def on_message(message: cl.Message):
                                 full_summary += content
                                 await summary_msg.stream_token(content)
         
-        # Ensure summary message is sent even if no moderation step was created
+        # Ensure summary message is sent even if no steps were created
         if not summary_sent:
             await summary_msg.send()
             summary_sent = True
         
         logger.debug(f"Finished streaming. Summary length: {len(full_summary)}")
         
-        # Clean up any remaining moderation steps
-        for step in moderation_steps.values():
+        # Clean up any remaining steps
+        for step in agent_steps.values():
             try:
                 await step.__aexit__(None, None, None)
             except Exception as e:
-                logger.warning(f"Error cleaning up moderation step: {e}")
+                logger.warning(f"Error cleaning up step: {e}")
         
         # Check if we got a summary, show error if not
         if not full_summary:
@@ -391,12 +566,12 @@ async def on_message(message: cl.Message):
         error_msg = cl.Message(content=f"Error: {str(e)}")
         await error_msg.send()
         
-        # Clean up any remaining moderation steps on error
-        for step in moderation_steps.values():
+        # Clean up any remaining steps on error
+        for step in agent_steps.values():
             try:
                 await step.__aexit__(None, None, None)
             except Exception as cleanup_error:
-                logger.warning(f"Error cleaning up moderation step on error: {cleanup_error}")
+                logger.warning(f"Error cleaning up step on error: {cleanup_error}")
 
 
 @cl.on_settings_update
